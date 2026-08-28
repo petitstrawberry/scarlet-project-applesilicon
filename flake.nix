@@ -55,7 +55,16 @@
             src = scarlet-sdk;
             buildAndTestSubdir = "cargo-scarlet";
             cargoLock.lockFile = "${scarlet-sdk}/Cargo.lock";
-            nativeBuildInputs = [ pkgs.curl ];
+            nativeBuildInputs = [ pkgs.curl pkgs.makeWrapper ];
+            # The image/check commands refresh git dependencies with Cargo.
+            # Keep this boolean valid even when an impure shell inherited it
+            # as an empty environment variable.
+            postInstall = ''
+              wrapProgram "$out/bin/cargo-scarlet" \
+                --set CARGO_NET_GIT_FETCH_WITH_CLI true \
+                --set SCARLET_CACHED_RUST_TOOLCHAIN ${rustToolchain} \
+                --set SCARLET_RUST_TOOLCHAIN ${rustToolchain}
+            '';
           };
 
           cargo-scarlet-plugin-limine = pkgs.rustPlatform.buildRustPackage {
@@ -68,10 +77,20 @@
 
           macvdmtool = pkgs.stdenv.mkDerivation {
             pname = "macvdmtool";
-            version = "unstable-b22ae51";
+            version = "unstable-b22ae51-no1";
             src = macvdmtool-src;
 
             nativeBuildInputs = [ pkgs.gnumake ];
+            patches = [
+              (pkgs.writeText "macvdmtool-no-1.patch" ''
+                diff --git a/main.cpp b/main.cpp
+                --- a/main.cpp
+                +++ b/main.cpp
+                @@ -325,1 +325,1 @@ int main2(int argc, char **argv)
+                -    int no = 0;
+                +    int no = 1;
+              '')
+            ];
 
             installPhase = ''
               runHook preInstall

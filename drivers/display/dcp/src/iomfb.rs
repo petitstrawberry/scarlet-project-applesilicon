@@ -1,9 +1,14 @@
 //! Apple DCP IOMFB shared-memory RPC transport.
 
+#[path = "iomfb/command_channel.rs"]
+mod command_channel;
+
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
+
+use command_channel::CommandChannel;
 
 use scarlet::device::iommu::{IommuDomain, IommuMapFlags};
 use scarlet::device::remoteproc::RemoteProcessor;
@@ -32,10 +37,15 @@ const SHMEM_FLAG: u64 = 4 << 4;
 const CONTEXT_CALLBACK: u8 = 0;
 const CONTEXT_COMMAND: u8 = 2;
 const CONTEXT_ASYNC: u8 = 3;
-const CONTEXT_OOB_CALLBACK: u8 = 4;
 const CONTEXT_OOB_COMMAND: u8 = 6;
 const CONTEXT_OOB_ASYNC: u8 = 7;
+const COMMAND_OFFSET: usize = 0;
+const COMMAND_SIZE: usize = 0x8000;
+const CALLBACK_SIZE: usize = 0x8000;
 const CALLBACK_OFFSET: usize = 0x60000;
+const ASYNC_OFFSET: usize = 0x40000;
+const OOB_ASYNC_OFFSET: usize = 0x48000;
+const OOB_CALLBACK_OFFSET: usize = 0x68000;
 const SWAP_SUBMIT_SIZE_V12_3: usize = 2916;
 const SWAP_SUBMIT_SIZE_V13_5: usize = 6276;
 const SWAP_SURFACE_SIZE_V12_3: usize = 516;
@@ -136,7 +146,8 @@ pub struct Iomfb {
     shmem: ContiguousPages,
     shmem_dva: u64,
     last_completed_swap: u32,
-    callback_ends: Vec<(u8, usize)>,
+    callback_contexts: Vec<u8>,
+    command_channel: CommandChannel,
     registers: Vec<(usize, usize)>,
     allocations: Vec<Allocation>,
     physical_mappings: Vec<PhysicalMapping>,
@@ -188,7 +199,8 @@ impl Iomfb {
             shmem,
             shmem_dva,
             last_completed_swap: 0,
-            callback_ends: Vec::new(),
+            callback_contexts: Vec::new(),
+            command_channel: CommandChannel::new(COMMAND_SIZE, PACKET_ALIGNMENT),
             registers,
             allocations: Vec::new(),
             physical_mappings: Vec::new(),
@@ -240,29 +252,28 @@ impl Iomfb {
         }
 
         let (context, offset, length, ack) = Self::parse_rpc(message.msg);
-        if !ack {
-            let base = Self::channel_offset(context)?
+        if ack {
+            // Synchronous callers consume their own ACKs while their pending
+            // state is live. Seeing one here means no caller can safely own it.
+            return Err("apple-dcp: IOMFB command ACK without active caller");
+        }
+        self.handle_callback(context, offset, length)?;
+        if LOG_CALLBACK_ACKS {
+            let base = Self::callback_offset(context)?
                 .checked_add(offset)
                 .ok_or("apple-dcp: IOMFB callback offset overflow")?;
-            scarlet::arch::invalidate_dcache_to_poc_range(
-                self.shmem.as_ptr() as usize + base,
-                length,
+            let header = self.packet_header(base)?;
+            let tag = [header.tag[3], header.tag[2], header.tag[1], header.tag[0]];
+            println!(
+                "[apple-dcp] cooperative IOMFB callback ACK tag={}{}{}{} context={} offset={:#x} length={}",
+                tag[0] as char,
+                tag[1] as char,
+                tag[2] as char,
+                tag[3] as char,
+                context,
+                offset,
+                length
             );
-            self.handle_callback(context, offset, length)?;
-            if LOG_CALLBACK_ACKS {
-                let header = self.packet_header(base)?;
-                let tag = [header.tag[3], header.tag[2], header.tag[1], header.tag[0]];
-                println!(
-                    "[apple-dcp] cooperative IOMFB callback ACK tag={}{}{}{} context={} offset={:#x} length={}",
-                    tag[0] as char,
-                    tag[1] as char,
-                    tag[2] as char,
-                    tag[3] as char,
-                    context,
-                    offset,
-                    length
-                );
-            }
         }
         Ok(true)
     }
@@ -314,34 +325,59 @@ impl Iomfb {
         )
     }
 
-    fn channel_offset(context: u8) -> Result<usize, &'static str> {
+    fn callback_offset(context: u8) -> Result<usize, &'static str> {
         match context {
             CONTEXT_CALLBACK => Ok(CALLBACK_OFFSET),
-            CONTEXT_ASYNC => Ok(0x40000),
-            CONTEXT_OOB_CALLBACK => Ok(0x68000),
-            CONTEXT_OOB_ASYNC => Ok(0x48000),
-            _ => Self::tx_offset(context),
+            CONTEXT_ASYNC => Ok(ASYNC_OFFSET),
+            // DCP uses the OOBCMD context value for DCP-to-AP OOB callbacks.
+            CONTEXT_OOB_COMMAND => Ok(OOB_CALLBACK_OFFSET),
+            CONTEXT_OOB_ASYNC => Ok(OOB_ASYNC_OFFSET),
+            _ => Err("apple-dcp: unsupported IOMFB callback context"),
         }
     }
 
-    fn tx_offset(context: u8) -> Result<usize, &'static str> {
-        match context {
-            CONTEXT_CALLBACK | CONTEXT_COMMAND => Ok(0),
-            CONTEXT_OOB_CALLBACK | CONTEXT_OOB_COMMAND => Ok(0x08000),
-            _ => Err("apple-dcp: unsupported IOMFB transmit context"),
+    fn command_context(in_callback: bool) -> u8 {
+        if in_callback {
+            CONTEXT_CALLBACK
+        } else {
+            CONTEXT_COMMAND
         }
     }
 
-    fn nested_command_context(context: u8, end: usize) -> (u8, usize) {
-        match context {
-            CONTEXT_CALLBACK => (CONTEXT_CALLBACK, end),
-            CONTEXT_COMMAND => (CONTEXT_CALLBACK, 0),
-            CONTEXT_OOB_CALLBACK => (CONTEXT_OOB_CALLBACK, end),
-            CONTEXT_OOB_COMMAND => (CONTEXT_OOB_CALLBACK, 0),
-            CONTEXT_ASYNC => (CONTEXT_COMMAND, 0),
-            CONTEXT_OOB_ASYNC => (CONTEXT_OOB_COMMAND, 0),
-            _ => (CONTEXT_COMMAND, 0),
+    fn is_command_ack_context(context: u8) -> bool {
+        matches!(context, CONTEXT_CALLBACK | CONTEXT_COMMAND)
+    }
+
+    fn acknowledge_callback(&self, context: u8) -> Result<(), &'static str> {
+        self.rtkit.send(&RtkitMessage {
+            ep: ENDPOINT,
+            msg: Self::rpc_message(context, 0, 0, true),
+        })
+    }
+
+    fn finish_callback(
+        &self,
+        context: u8,
+        result: Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let ack_result = self.acknowledge_callback(context);
+        match result {
+            Err(error) => {
+                // The callback stream must still be released. The processing
+                // error remains the primary diagnostic if sending the ACK also
+                // fails.
+                let _ = ack_result;
+                Err(error)
+            }
+            Ok(()) => ack_result,
         }
+    }
+
+    fn packet_length(input_len: usize, output_len: usize) -> Result<usize, &'static str> {
+        mem::size_of::<PacketHeader>()
+            .checked_add(input_len)
+            .and_then(|length| length.checked_add(output_len))
+            .ok_or("apple-dcp: IOMFB packet length overflow")
     }
 
     fn write_packet(
@@ -351,10 +387,7 @@ impl Iomfb {
         input: &[u8],
         output_len: usize,
     ) -> Result<usize, &'static str> {
-        let length = mem::size_of::<PacketHeader>()
-            .checked_add(input.len())
-            .and_then(|length| length.checked_add(output_len))
-            .ok_or("apple-dcp: IOMFB packet length overflow")?;
+        let length = Self::packet_length(input.len(), output_len)?;
         let aligned = length.div_ceil(PACKET_ALIGNMENT) * PACKET_ALIGNMENT;
         let packet = self.shared_slice_mut(offset, aligned)?;
         packet.fill(0);
@@ -383,199 +416,243 @@ impl Iomfb {
         offset: usize,
         length: usize,
     ) -> Result<(), &'static str> {
-        let base = Self::channel_offset(context)?
-            .checked_add(offset)
-            .ok_or("apple-dcp: IOMFB callback offset overflow")?;
+        let channel_offset = match Self::callback_offset(context) {
+            Ok(channel_offset) => channel_offset,
+            Err(error) => return self.finish_callback(context, Err(error)),
+        };
+        if offset
+            .checked_add(length)
+            .filter(|end| *end <= CALLBACK_SIZE)
+            .is_none()
+        {
+            return self.finish_callback(
+                context,
+                Err("apple-dcp: IOMFB callback channel range out of bounds"),
+            );
+        }
+        if length < mem::size_of::<PacketHeader>() {
+            return self.finish_callback(
+                context,
+                Err("apple-dcp: IOMFB callback shorter than packet header"),
+            );
+        }
+        let base = match channel_offset.checked_add(offset) {
+            Some(base) => base,
+            None => {
+                return self
+                    .finish_callback(context, Err("apple-dcp: IOMFB callback offset overflow"));
+            }
+        };
         scarlet::arch::invalidate_dcache_to_poc_range(self.shmem.as_ptr() as usize + base, length);
-        let header = self.packet_header(base)?;
+        let header = match self.packet_header(base) {
+            Ok(header) => header,
+            Err(error) => return self.finish_callback(context, Err(error)),
+        };
+        let packet_length =
+            match Self::packet_length(header.input_len as usize, header.output_len as usize) {
+                Ok(packet_length) => packet_length,
+                Err(error) => return self.finish_callback(context, Err(error)),
+            };
+        if packet_length > length {
+            return self.finish_callback(
+                context,
+                Err("apple-dcp: IOMFB callback packet exceeds message length"),
+            );
+        }
         let tag = [header.tag[3], header.tag[2], header.tag[1], header.tag[0]];
         let input_offset = base + mem::size_of::<PacketHeader>();
-        let callback_end = offset
-            .checked_add(length.div_ceil(PACKET_ALIGNMENT) * PACKET_ALIGNMENT)
-            .ok_or("apple-dcp: IOMFB callback stack overflow")?;
-        self.callback_ends.push((context, callback_end));
+        self.callback_contexts.push(context);
 
-        if header.output_len != 0 {
-            let output_offset = input_offset + header.input_len as usize;
-            self.shared_slice_mut(output_offset, header.output_len as usize)?
-                .fill(0);
-        }
-
-        let result = match &tag {
-            b"D120" => {
-                self.handle_boot_callback()?;
-                if header.output_len != 0 {
-                    let output_offset = input_offset + header.input_len as usize;
-                    self.shared_slice_mut(output_offset, header.output_len as usize)?[0] = 1;
-                }
-                Ok(())
+        let result = (|| -> Result<(), &'static str> {
+            if header.output_len != 0 {
+                let output_offset = input_offset + header.input_len as usize;
+                self.shared_slice_mut(output_offset, header.output_len as usize)?
+                    .fill(0);
             }
-            b"D411" => self.handle_map_register(input_offset, header.input_len as usize),
-            b"D451" => self.handle_allocate_buffer(input_offset, header.input_len as usize),
-            b"D452" => self.handle_map_physical(input_offset, header.input_len as usize),
-            b"D454" => self.handle_release_descriptor(input_offset, header.input_len as usize),
-            b"D003" => {
-                if let Some(bandwidth) = self.bandwidth {
-                    let output = self.shared_slice_mut(
-                        input_offset + header.input_len as usize,
-                        header.output_len as usize,
-                    )?;
-                    if output.len() < 60 {
-                        return Err("apple-dcp: short D003 response");
+
+            match &tag {
+                b"D120" => {
+                    self.handle_boot_callback()?;
+                    if header.output_len != 0 {
+                        let output_offset = input_offset + header.input_len as usize;
+                        self.shared_slice_mut(output_offset, header.output_len as usize)?[0] = 1;
                     }
-                    write_u64(output, 8, bandwidth.scratch);
-                    write_u64(output, 16, bandwidth.doorbell);
-                    write_u32(output, 28, bandwidth.doorbell_bit);
-                    write_u32(output, 44, 4);
+                    Ok(())
                 }
-                Ok(())
-            }
-            b"D100" => {
-                let mut response = [0u8; 4];
-                let tag = if self.firmware_12_3 {
-                    *b"A358"
-                } else {
-                    *b"A374"
-                };
-                self.call(tag, &[], &mut response)
-            }
-            b"D206" => {
-                let mut response = [0u8; 4];
-                self.call(*b"A131", &[], &mut response)?;
-                if header.output_len != 0 {
-                    self.shared_slice_mut(
-                        input_offset + header.input_len as usize,
-                        header.output_len as usize,
-                    )?[0] = 1;
+                b"D411" => self.handle_map_register(input_offset, header.input_len as usize),
+                b"D451" => self.handle_allocate_buffer(input_offset, header.input_len as usize),
+                b"D452" => self.handle_map_physical(input_offset, header.input_len as usize),
+                b"D454" => self.handle_release_descriptor(input_offset, header.input_len as usize),
+                b"D003" => {
+                    if let Some(bandwidth) = self.bandwidth {
+                        let output = self.shared_slice_mut(
+                            input_offset + header.input_len as usize,
+                            header.output_len as usize,
+                        )?;
+                        if output.len() < 60 {
+                            return Err("apple-dcp: short D003 response");
+                        }
+                        write_u64(output, 8, bandwidth.scratch);
+                        write_u64(output, 16, bandwidth.doorbell);
+                        write_u32(output, 28, bandwidth.doorbell_bit);
+                        write_u32(output, 44, 4);
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            b"D207" => {
-                let mut response = [0u8; 4];
-                self.call(*b"A132", &[], &mut response)?;
-                if header.output_len != 0 {
-                    self.shared_slice_mut(
-                        input_offset + header.input_len as usize,
-                        header.output_len as usize,
-                    )?[0] = 1;
+                b"D100" => {
+                    let mut response = [0u8; 4];
+                    let tag = if self.firmware_12_3 {
+                        *b"A358"
+                    } else {
+                        *b"A374"
+                    };
+                    self.call(tag, &[], &mut response)
                 }
-                Ok(())
-            }
-            b"D124" => {
-                let input = self.shared_slice(input_offset, header.input_len as usize)?;
-                if input.len() >= 72 && header.output_len >= 33 {
-                    let value = input[68..72].to_vec();
-                    let output = self.shared_slice_mut(
-                        input_offset + header.input_len as usize,
-                        header.output_len as usize,
-                    )?;
-                    output[..4].copy_from_slice(&value);
+                b"D206" => {
+                    let mut response = [0u8; 4];
+                    self.call(*b"A131", &[], &mut response)?;
+                    if header.output_len != 0 {
+                        self.shared_slice_mut(
+                            input_offset + header.input_len as usize,
+                            header.output_len as usize,
+                        )?[0] = 1;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            b"D126" | b"D127" | b"D128" | b"D414" => {
-                if header.output_len != 0 {
-                    self.shared_slice_mut(
-                        input_offset + header.input_len as usize,
-                        header.output_len as usize,
-                    )?[0] = 1;
+                b"D207" => {
+                    let mut response = [0u8; 4];
+                    self.call(*b"A132", &[], &mut response)?;
+                    if header.output_len != 0 {
+                        self.shared_slice_mut(
+                            input_offset + header.input_len as usize,
+                            header.output_len as usize,
+                        )?[0] = 1;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-            b"D129" => {
-                if header.output_len >= 20 {
+                b"D124" => {
                     let input = self.shared_slice(input_offset, header.input_len as usize)?;
-                    if input.len() < 16 {
-                        return Err("apple-dcp: short D129 request");
+                    if input.len() >= 72 && header.output_len >= 33 {
+                        let value = input[68..72].to_vec();
+                        let output = self.shared_slice_mut(
+                            input_offset + header.input_len as usize,
+                            header.output_len as usize,
+                        )?;
+                        output[..4].copy_from_slice(&value);
                     }
-                    let values = input[..16].to_vec();
+                    Ok(())
+                }
+                b"D126" | b"D127" | b"D128" | b"D414" => {
+                    if header.output_len != 0 {
+                        self.shared_slice_mut(
+                            input_offset + header.input_len as usize,
+                            header.output_len as usize,
+                        )?[0] = 1;
+                    }
+                    Ok(())
+                }
+                b"D129" => {
+                    if header.output_len >= 20 {
+                        let input = self.shared_slice(input_offset, header.input_len as usize)?;
+                        if input.len() < 16 {
+                            return Err("apple-dcp: short D129 request");
+                        }
+                        let values = input[..16].to_vec();
+                        let output = self.shared_slice_mut(
+                            input_offset + header.input_len as usize,
+                            header.output_len as usize,
+                        )?;
+                        output[..16].copy_from_slice(&values);
+                        write_u32(output, 16, 1);
+                    }
+                    Ok(())
+                }
+                b"D114" => {
+                    if header.output_len < 8 {
+                        return Err("apple-dcp: short D114 response");
+                    }
                     let output = self.shared_slice_mut(
                         input_offset + header.input_len as usize,
                         header.output_len as usize,
                     )?;
-                    output[..16].copy_from_slice(&values);
-                    write_u32(output, 16, 1);
+                    write_u32(output, 4, 1);
+                    Ok(())
                 }
-                Ok(())
-            }
-            b"D114" => {
-                if header.output_len < 8 {
-                    return Err("apple-dcp: short D114 response");
+                b"D201" => self.handle_map_piodma(input_offset, header.input_len as usize),
+                b"D202" => self.handle_unmap_piodma(input_offset, header.input_len as usize),
+                b"D209" | b"D300" | b"D401" | b"D404" | b"D406" | b"D593" => Ok(()),
+                b"D408" => {
+                    let clock_frequency = self.clock_frequency;
+                    let output = self.shared_slice_mut(
+                        input_offset + header.input_len as usize,
+                        header.output_len as usize,
+                    )?;
+                    if output.len() < 8 {
+                        return Err("apple-dcp: short D408 response");
+                    }
+                    write_u64(output, 0, clock_frequency);
+                    Ok(())
                 }
-                let output = self.shared_slice_mut(
-                    input_offset + header.input_len as usize,
-                    header.output_len as usize,
-                )?;
-                write_u32(output, 4, 1);
-                Ok(())
-            }
-            b"D201" => self.handle_map_piodma(input_offset, header.input_len as usize),
-            b"D202" => self.handle_unmap_piodma(input_offset, header.input_len as usize),
-            b"D209" | b"D300" | b"D401" | b"D404" | b"D406" | b"D593" => Ok(()),
-            b"D408" => {
-                let clock_frequency = self.clock_frequency;
+                b"D589" => {
+                    let input = self.shared_slice(input_offset, header.input_len as usize)?;
+                    if input.len() < mem::size_of::<u32>() {
+                        return Err("apple-dcp: short IOMFB swap completion");
+                    }
+                    self.last_completed_swap = u32::from_le_bytes(
+                        input[..4]
+                            .try_into()
+                            .map_err(|_| "apple-dcp: invalid IOMFB swap completion")?,
+                    );
+                    Ok(())
+                }
+                b"D000" | b"D001" | b"D108" | b"D109" | b"D110" | b"D111" | b"D112" | b"D113"
+                | b"D413" | b"D415" | b"D552" | b"D561" | b"D563" | b"D565" | b"D567" | b"D582" => {
+                    if header.output_len != 0 {
+                        let output_offset = input_offset + header.input_len as usize;
+                        self.shared_slice_mut(output_offset, header.output_len as usize)?[0] = 1;
+                    }
+                    Ok(())
+                }
+                b"D002" | b"D006" | b"D101" | b"D102" | b"D103" | b"D104" | b"D107" | b"D115"
+                | b"D121" | b"D122" | b"D208" | b"D574" | b"D576" | b"D577" | b"D584" | b"D588"
+                | b"D591" | b"D592" | b"D594" | b"D596" | b"D597" | b"D598" => Ok(()),
+                _ => {
+                    let input_len = header.input_len;
+                    let output_len = header.output_len;
+                    println!(
+                        "[apple-dcp] unsupported IOMFB callback {}{}{}{} in={} out={}",
+                        tag[0] as char,
+                        tag[1] as char,
+                        tag[2] as char,
+                        tag[3] as char,
+                        input_len,
+                        output_len
+                    );
+                    Err("apple-dcp: unsupported IOMFB callback")
+                }
+            }?;
+
+            if tag == *b"D209" {
                 let output = self.shared_slice_mut(
                     input_offset + header.input_len as usize,
                     header.output_len as usize,
                 )?;
                 if output.len() < 8 {
-                    return Err("apple-dcp: short D408 response");
+                    return Err("apple-dcp: short D209 response");
                 }
-                write_u64(output, 0, clock_frequency);
-                Ok(())
+                let milliseconds =
+                    time::system_time_us().unwrap_or_else(time::current_time) / 1_000;
+                write_u64(output, 0, milliseconds);
             }
-            b"D589" => {
-                let input = self.shared_slice(input_offset, header.input_len as usize)?;
-                if input.len() < mem::size_of::<u32>() {
-                    return Err("apple-dcp: short IOMFB swap completion");
-                }
-                self.last_completed_swap = u32::from_le_bytes(
-                    input[..4]
-                        .try_into()
-                        .map_err(|_| "apple-dcp: invalid IOMFB swap completion")?,
-                );
-                Ok(())
-            }
-            b"D000" | b"D001" | b"D108" | b"D109" | b"D110" | b"D111" | b"D112" | b"D113"
-            | b"D413" | b"D415" | b"D552" | b"D561" | b"D563" | b"D565" | b"D567" | b"D582" => {
-                if header.output_len != 0 {
-                    let output_offset = input_offset + header.input_len as usize;
-                    self.shared_slice_mut(output_offset, header.output_len as usize)?[0] = 1;
-                }
-                Ok(())
-            }
-            b"D002" | b"D006" | b"D101" | b"D102" | b"D103" | b"D104" | b"D107" | b"D115"
-            | b"D121" | b"D122" | b"D208" | b"D574" | b"D576" | b"D577" | b"D584" | b"D588"
-            | b"D591" | b"D592" | b"D594" | b"D596" | b"D597" | b"D598" => Ok(()),
-            _ => {
-                let input_len = header.input_len;
-                let output_len = header.output_len;
-                println!(
-                    "[apple-dcp] unsupported IOMFB callback {}{}{}{} in={} out={}",
-                    tag[0] as char,
-                    tag[1] as char,
-                    tag[2] as char,
-                    tag[3] as char,
-                    input_len,
-                    output_len
-                );
-                Err("apple-dcp: unsupported IOMFB callback")
-            }
-        };
-        self.callback_ends.pop();
-        result?;
 
-        if tag == *b"D209" {
-            let output = self.shared_slice_mut(
-                input_offset + header.input_len as usize,
-                header.output_len as usize,
-            )?;
-            if output.len() < 8 {
-                return Err("apple-dcp: short D209 response");
-            }
-            let milliseconds = time::system_time_us().unwrap_or_else(time::current_time) / 1_000;
-            write_u64(output, 0, milliseconds);
-        }
+            Ok(())
+        })();
+        let popped_context = self.callback_contexts.pop();
+        let result = if popped_context == Some(context) {
+            result
+        } else {
+            Err("apple-dcp: IOMFB callback stack mismatch")
+        };
 
         if header.output_len != 0 {
             let output_offset = input_offset + header.input_len as usize;
@@ -584,11 +661,7 @@ impl Iomfb {
                 header.output_len as usize,
             );
         }
-        self.rtkit.send(&RtkitMessage {
-            ep: ENDPOINT,
-            msg: Self::rpc_message(context, 0, 0, true),
-        })?;
-        Ok(())
+        self.finish_callback(context, result)
     }
 
     fn next_descriptor_id(&mut self) -> u32 {
@@ -993,47 +1066,85 @@ impl Iomfb {
     }
 
     fn call(&mut self, tag: [u8; 4], input: &[u8], output: &mut [u8]) -> Result<(), &'static str> {
-        let (expected_context, packet_offset) = self
-            .callback_ends
-            .last()
-            .copied()
-            .map(|(context, end)| Self::nested_command_context(context, end))
-            .unwrap_or((CONTEXT_COMMAND, 0));
-        let packet_base = Self::tx_offset(expected_context)?;
+        let expected_context = Self::command_context(!self.callback_contexts.is_empty());
+        let packet_length = Self::packet_length(input.len(), output.len())?;
+        let pending = self
+            .command_channel
+            .reserve(expected_context, packet_length)?;
         let wire_tag = [tag[3], tag[2], tag[1], tag[0]];
-        let length =
-            self.write_packet(packet_base + packet_offset, wire_tag, input, output.len())?;
-        self.rtkit.send(&RtkitMessage {
+        let length = match self.write_packet(
+            COMMAND_OFFSET + pending.offset,
+            wire_tag,
+            input,
+            output.len(),
+        ) {
+            Ok(length) => length,
+            Err(error) => {
+                self.command_channel.release(pending)?;
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.rtkit.send(&RtkitMessage {
             ep: ENDPOINT,
-            msg: Self::rpc_message(expected_context, length, packet_offset, false),
-        })?;
+            msg: Self::rpc_message(expected_context, length, pending.offset, false),
+        }) {
+            self.command_channel.release(pending)?;
+            return Err(error);
+        }
 
         let start = time::current_time();
-        loop {
+        let result = loop {
             let elapsed = time::current_time().saturating_sub(start);
             if elapsed >= REPLY_TIMEOUT_US {
-                return Err("apple-dcp: timeout waiting for IOMFB RPC reply");
+                break Err("apple-dcp: timeout waiting for IOMFB RPC reply");
             }
-            let message = self.recv_timeout(REPLY_TIMEOUT_US - elapsed)?;
+            let message = match self.recv_timeout(REPLY_TIMEOUT_US - elapsed) {
+                Ok(message) => message,
+                Err(error) => break Err(error),
+            };
             if message & MESSAGE_TYPE_MASK != MESSAGE_TYPE_RPC {
                 continue;
             }
             let (context, offset, callback_length, ack) = Self::parse_rpc(message);
-            if ack && context == expected_context {
-                let response_base = Self::channel_offset(expected_context)?;
+            if ack {
+                if !Self::is_command_ack_context(context) {
+                    break Err("apple-dcp: unexpected IOMFB command ACK context");
+                }
                 scarlet::arch::invalidate_dcache_to_poc_range(
-                    self.shmem.as_ptr() as usize + response_base + packet_offset,
+                    self.shmem.as_ptr() as usize + COMMAND_OFFSET + pending.offset,
                     length,
                 );
                 let output_offset =
-                    response_base + packet_offset + mem::size_of::<PacketHeader>() + input.len();
-                output.copy_from_slice(self.shared_slice(output_offset, output.len())?);
-                return Ok(());
+                    COMMAND_OFFSET + pending.offset + mem::size_of::<PacketHeader>() + input.len();
+                let response = match self.shared_slice(output_offset, output.len()) {
+                    Ok(response) => response,
+                    Err(error) => break Err(error),
+                };
+                output.copy_from_slice(response);
+                break Ok(());
             }
-            if !ack {
-                self.handle_callback(context, offset, callback_length)?;
+            if let Err(error) = self.handle_callback(context, offset, callback_length) {
+                break Err(error);
             }
+        };
+
+        if result.is_ok() {
+            self.command_channel.release(pending)?;
+        } else {
+            // Once a published command fails without its ACK, its shared-memory
+            // slot and firmware stream ownership are unknown. Never reuse them.
+            self.command_channel.poison();
+            println!(
+                "[apple-dcp] IOMFB command {}{}{}{} context={} offset={:#x} failed; channel poisoned",
+                tag[0] as char,
+                tag[1] as char,
+                tag[2] as char,
+                tag[3] as char,
+                pending.context,
+                pending.offset
+            );
         }
+        result
     }
 
     /// Begin a runtime swap and return the firmware-assigned swap identifier.

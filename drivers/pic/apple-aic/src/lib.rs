@@ -27,8 +27,8 @@ use scarlet::{
     interrupt::{
         CpuId, InterruptClaim, InterruptError, InterruptId, InterruptResult, Priority,
         controllers::{
-            ExternalInterruptController, IrqFlow, IrqMapping, LocalInterruptType, PendingIrq,
-            RESCHEDULE_IPI_VIRQ, SOFTWARE_IPI_HWIRQ,
+            ExternalInterruptController, InterruptControllerInitMode, IrqFlow, IrqMapping,
+            LocalInterruptType, PendingIrq, RESCHEDULE_IPI_VIRQ, SOFTWARE_IPI_HWIRQ,
         },
     },
 };
@@ -417,7 +417,8 @@ const fn aic_ipi_send_cpu(cpu: CpuId) -> u32 {
 
 impl ExternalInterruptController for Aic {
     /// Initialize the AIC.
-    fn init(&mut self) -> InterruptResult<()> {
+    fn init(&mut self, mode: InterruptControllerInitMode) -> InterruptResult<()> {
+        debug_assert_eq!(mode, InterruptControllerInitMode::ColdBootReset);
         scarlet::early_println!("[AIC] init: initializing hardware...");
 
         // Initialize hardware
@@ -441,7 +442,12 @@ impl ExternalInterruptController for Aic {
         Ok(())
     }
 
-    fn init_for_cpu(&mut self, cpu_id: CpuId) -> InterruptResult<()> {
+    fn init_for_cpu(
+        &mut self,
+        cpu_id: CpuId,
+        mode: InterruptControllerInitMode,
+    ) -> InterruptResult<()> {
+        debug_assert_eq!(mode, InterruptControllerInitMode::ColdBootReset);
         self.validate_cpu_id(cpu_id)?;
         scarlet::early_println!("[AIC] CPU {}: FIQ prepare begin", cpu_id);
         fiq::prepare_cpu(cpu_id);

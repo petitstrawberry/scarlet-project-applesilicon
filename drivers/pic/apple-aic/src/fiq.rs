@@ -101,29 +101,29 @@ fn host_timer_sources(vhe: bool, physical: u64, virtual_: u64) -> u32 {
 }
 
 pub(super) fn prepare_cpu(cpu_id: u32) {
-    scarlet::early_println!("[AIC] CPU {}: reading MPIDR", cpu_id);
+    scarlet::println!("[AIC] CPU {}: reading MPIDR", cpu_id);
     let cpu_index = cpu_id as usize;
     if cpu_index < MAX_FAST_IPI_CPUS {
         CPU_MPIDRS[cpu_index].store(registers::read_mpidr(), Ordering::Relaxed);
         CPU_MPIDR_VALID.fetch_or(1 << cpu_index, Ordering::Release);
     }
 
-    scarlet::early_println!("[AIC] CPU {}: reading local FIQ state", cpu_id);
+    scarlet::println!("[AIC] CPU {}: reading local FIQ state", cpu_id);
     let state = FiqState::capture_traced(cpu_id);
-    scarlet::early_println!("[AIC] CPU {}: local FIQ state captured", cpu_id);
+    scarlet::println!("[AIC] CPU {}: local FIQ state captured", cpu_id);
 
     if state.el2.is_some() {
         registers::mask_physical_timer(state.local.cntp_ctl | TIMER_IMASK);
-        scarlet::early_println!("[AIC] CPU {}: physical host timer masked", cpu_id);
+        scarlet::println!("[AIC] CPU {}: physical host timer masked", cpu_id);
     } else {
         registers::mask_virtual_timer(state.local.cntv_ctl | TIMER_IMASK);
-        scarlet::early_println!("[AIC] CPU {}: virtual host timer masked", cpu_id);
+        scarlet::println!("[AIC] CPU {}: virtual host timer masked", cpu_id);
     }
     registers::clear_fast_ipi();
-    scarlet::early_println!("[AIC] CPU {}: fast IPI cleared", cpu_id);
+    scarlet::println!("[AIC] CPU {}: fast IPI cleared", cpu_id);
     registers::write_pmcr0(state.local.pmcr0 & !(PMCR0_IMODE_MASK | PMCR0_IACT));
     registers::write_upmcr0(state.local.upmcr0 & !UPMCR0_IMODE_MASK);
-    scarlet::early_println!("[AIC] CPU {}: PMU FIQ sources disabled", cpu_id);
+    scarlet::println!("[AIC] CPU {}: PMU FIQ sources disabled", cpu_id);
 
     if let Some(el2) = state.el2 {
         registers::mask_guest_timers(
@@ -134,7 +134,7 @@ pub(super) fn prepare_cpu(cpu_id: u32) {
     }
 
     registers::synchronize();
-    scarlet::early_println!("[AIC] CPU {}: FIQ state synchronized", cpu_id);
+    scarlet::println!("[AIC] CPU {}: FIQ state synchronized", cpu_id);
     report_prepared(cpu_id, &state);
 }
 
@@ -143,7 +143,7 @@ pub(super) fn send_fast_ipi(target_cpu: u32) -> bool {
     if cpu_index >= MAX_FAST_IPI_CPUS
         || CPU_MPIDR_VALID.load(Ordering::Acquire) & (1 << cpu_index) == 0
     {
-        scarlet::early_println!(
+        scarlet::println!(
             "[AIC][IPI-SEND] rejected source_cpu={} target_cpu={} valid_mask={:#x}",
             scarlet::arch::get_cpu().get_cpuid(),
             target_cpu,
@@ -155,7 +155,7 @@ pub(super) fn send_fast_ipi(target_cpu: u32) -> bool {
     let source_mpidr = registers::read_mpidr();
     let target_mpidr = CPU_MPIDRS[cpu_index].load(Ordering::Relaxed);
     if DIAGNOSTIC_LOG_SUCCESSFUL_FAST_IPI_SENDS {
-        scarlet::early_println!(
+        scarlet::println!(
             "[AIC][IPI-SEND] source_cpu={} source_mpidr={:#x} target_cpu={} target_mpidr={:#x}",
             scarlet::arch::get_cpu().get_cpuid(),
             source_mpidr,
@@ -214,7 +214,7 @@ pub(super) fn claim_pending(cpu_id: u32) -> InterruptClaim {
 
 fn report_prepared(cpu_id: u32, state: &FiqState) {
     let el2 = state.el2.unwrap_or_default();
-    scarlet::early_println!(
+    scarlet::println!(
         "[AIC][FIQ] cpu={} prepared cntp={:#x} cntv={:#x} gpt={:#x} gvt={:#x} gate={:#x}",
         cpu_id,
         state.local.cntp_ctl,
@@ -223,7 +223,7 @@ fn report_prepared(cpu_id: u32, state: &FiqState) {
         el2.guest_cntv_ctl,
         el2.vm_timer_enable
     );
-    scarlet::early_println!(
+    scarlet::println!(
         "[AIC][FIQ] cpu={} pre ipi={:#x} pmcr0={:#x} upmcr0={:#x} upmsr={:#x} hcr={:#x} cnthctl={:#x} ich_hcr={:#x} ich_misr={:#x}",
         cpu_id,
         state.local.fast_ipi_status,
@@ -247,7 +247,7 @@ fn report_once(cpu_id: u32, sources: u32, state: &FiqState) {
     }
 
     let el2 = state.el2.unwrap_or_default();
-    scarlet::early_println!(
+    scarlet::println!(
         "[AIC][FIQ] first cpu={} sources={:#x} elr={:#x} spsr={:#x} daif={:#x} isr={:#x}",
         cpu_id,
         sources,
@@ -256,7 +256,7 @@ fn report_once(cpu_id: u32, sources: u32, state: &FiqState) {
         state.local.daif,
         state.local.isr
     );
-    scarlet::early_println!(
+    scarlet::println!(
         "[AIC][FIQ] first cntp={:#x} cntv={:#x} gpt={:#x} gvt={:#x} gate={:#x} ipi={:#x} pmcr0={:#x} upmcr0={:#x} upmsr={:#x}",
         state.local.cntp_ctl,
         state.local.cntv_ctl,

@@ -3,6 +3,12 @@ schema_version = 2
 [project]
 name = "scarlet-aarch64-apple-limine-full"
 
+# Userspace packages need the native SGFX link recipe that the sgfx-native
+# bundle stages in .scarlet/sgfx: the dynamic interpreter path plus the VirGL
+# driver library. cargo-scarlet passes this through cargo --config.
+[userspace]
+cargo-config = ".scarlet/sgfx/userspace.toml"
+
 [bsp]
 path = "bsp"
 package = "scarlet"

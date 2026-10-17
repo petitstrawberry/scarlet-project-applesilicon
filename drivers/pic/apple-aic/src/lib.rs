@@ -165,7 +165,7 @@ impl Aic {
         let info = unsafe { mmio::read32(base_addr + AIC_INFO) };
         let num_irqs = info & 0xFFFF; // bits [15:0] = NR_HW
 
-        scarlet::early_println!(
+        scarlet::println!(
             "[AIC] new: base_addr={:#x}, num_irqs={}, max_cpus={}, fast_ipi={}",
             base_addr,
             num_irqs,
@@ -250,7 +250,7 @@ impl Aic {
             mmio::write32(self.reg_addr(AIC_IPI_ACK), AIC_IPI_SELF | AIC_IPI_OTHER);
         }
 
-        scarlet::early_println!(
+        scarlet::println!(
             "[AIC] init_hw: masked {} IRQs, cleared software triggers",
             self.num_irqs
         );
@@ -419,21 +419,21 @@ impl ExternalInterruptController for Aic {
     /// Initialize the AIC.
     fn init(&mut self, mode: InterruptControllerInitMode) -> InterruptResult<()> {
         debug_assert_eq!(mode, InterruptControllerInitMode::ColdBootReset);
-        scarlet::early_println!("[AIC] init: initializing hardware...");
+        scarlet::println!("[AIC] init: initializing hardware...");
 
         // Initialize hardware
         self.init_hw();
 
         // Verify CPU ID matches
         let cpu_id = self.whoami();
-        scarlet::early_println!("[AIC] init: WHOAMI={}", cpu_id);
+        scarlet::println!("[AIC] init: WHOAMI={}", cpu_id);
 
         if self.fast_ipi {
             self.mask_ipis();
         } else {
             self.unmask_ipis();
         }
-        scarlet::early_println!(
+        scarlet::println!(
             "[AIC] init: CPU {} IPI transport={}",
             cpu_id,
             if self.fast_ipi { "fast-fiq" } else { "mmio" }
@@ -449,17 +449,17 @@ impl ExternalInterruptController for Aic {
     ) -> InterruptResult<()> {
         debug_assert_eq!(mode, InterruptControllerInitMode::ColdBootReset);
         self.validate_cpu_id(cpu_id)?;
-        scarlet::early_println!("[AIC] CPU {}: FIQ prepare begin", cpu_id);
+        scarlet::println!("[AIC] CPU {}: FIQ prepare begin", cpu_id);
         fiq::prepare_cpu(cpu_id);
-        scarlet::early_println!("[AIC] CPU {}: FIQ prepare done", cpu_id);
+        scarlet::println!("[AIC] CPU {}: FIQ prepare done", cpu_id);
         self.ack_ipi();
-        scarlet::early_println!("[AIC] CPU {}: stale IPI acknowledged", cpu_id);
+        scarlet::println!("[AIC] CPU {}: stale IPI acknowledged", cpu_id);
         if self.fast_ipi {
             self.mask_ipis();
         } else {
             self.unmask_ipis();
         }
-        scarlet::early_println!("[AIC] CPU {}: per-CPU init done", cpu_id);
+        scarlet::println!("[AIC] CPU {}: per-CPU init done", cpu_id);
         Ok(())
     }
 
@@ -677,7 +677,7 @@ unsafe impl Sync for Aic {}
 
 /// Probe function for AIC platform device.
 fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
-    scarlet::early_println!("[AIC] probe: probing device {}", device.name());
+    scarlet::println!("[AIC] probe: probing device {}", device.name());
 
     // Get memory resources
     let mem_resources: alloc::vec::Vec<_> = device
@@ -693,9 +693,9 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let size = mem_resources
         .get(0)
         .map(|r| r.end - r.start + 1)
-        .unwrap_or(0x8000);
+        .unwrap_or(0x8000) as usize;
 
-    scarlet::early_println!(
+    scarlet::println!(
         "[AIC] probe: physical address={:#x}, size={:#x}",
         paddr,
         size
@@ -703,16 +703,16 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
 
     // Map the AIC MMIO region
     let base_addr = scarlet::vm::ioremap(paddr, size).map_err(|e| {
-        scarlet::early_println!("[AIC] probe: ioremap failed: {}", e);
+        scarlet::println!("[AIC] probe: ioremap failed: {}", e);
         e
     })?;
 
-    scarlet::early_println!("[AIC] probe: mapped to virtual address={:#x}", base_addr);
+    scarlet::println!("[AIC] probe: mapped to virtual address={:#x}", base_addr);
 
     // Determine max_cpus from environment
     let max_cpus = scarlet::environment::MAX_NUM_CPUS as CpuId;
 
-    scarlet::early_println!("[AIC] probe: max_cpus={}", max_cpus);
+    scarlet::println!("[AIC] probe: max_cpus={}", max_cpus);
 
     let fast_ipi = device.compatible().contains(&"apple,t8103-aic");
     // if SUPPRESS_SCHEDULER_IPI_KICKS {
@@ -732,11 +732,11 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
                 scarlet::arch::interrupt::TimerInterruptRoute::FastInterrupt,
                 None,
             );
-            scarlet::early_println!("[AIC] probe: AIC registered successfully");
+            scarlet::println!("[AIC] probe: AIC registered successfully");
             Ok(())
         }
         Err(e) => {
-            scarlet::early_println!("[AIC] probe: registration failed: {}", e);
+            scarlet::println!("[AIC] probe: registration failed: {}", e);
             // Clean up the ioremap
             scarlet::vm::iounmap(base_addr);
             Err(e)
@@ -752,7 +752,7 @@ fn remove_fn(_device: &PlatformDeviceInfo) -> Result<(), &'static str> {
 
 /// Register the AIC driver with the device manager.
 fn register_driver() {
-    scarlet::early_println!("[AIC] register_driver: registering AIC driver");
+    scarlet::println!("[AIC] register_driver: registering AIC driver");
 
     let driver = PlatformDeviceDriver::new(
         "apple,aic",

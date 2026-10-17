@@ -10,7 +10,7 @@ use core::mem;
 
 use command_channel::CommandChannel;
 
-use scarlet::device::iommu::{IommuDomain, IommuMapFlags};
+use scarlet::device::iommu::{IommuDomain, IommuMapFlags, Iova, PhysAddr};
 use scarlet::device::remoteproc::RemoteProcessor;
 use scarlet::mem::page::ContiguousPages;
 use scarlet::println;
@@ -56,6 +56,15 @@ const SWAP_SURFACE_IOVA_OFFSET_V12_3: usize = 2864;
 const SWAP_SURFACE_IOVA_OFFSET_V13_5: usize = 3352;
 const SWAP_SURFACE_2: u32 = 1 << 2;
 const SWAP_SET_BACKGROUND: u32 = 1 << 31;
+
+/// IOMFB method tag for the panel brightness correction value.
+///
+/// The tag is not firmware-version dependent in the reference protocol dump.
+const BRIGHTNESS_CORRECTION_TAG: [u8; 4] = *b"A427";
+
+/// Fixed-point scale of the brightness correction value.
+const BRIGHTNESS_CORRECTION_FULL: u32 = 1 << 16;
+
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct PacketHeader {
@@ -148,7 +157,7 @@ pub struct Iomfb {
     last_completed_swap: u32,
     callback_contexts: Vec<u8>,
     command_channel: CommandChannel,
-    registers: Vec<(usize, usize)>,
+    registers: Vec<(u64, usize)>,
     allocations: Vec<Allocation>,
     physical_mappings: Vec<PhysicalMapping>,
     next_descriptor_id: u32,
@@ -172,7 +181,7 @@ impl Iomfb {
     /// An initialized transport, or a protocol/transport error.
     pub fn new(
         rtkit: Arc<AppleRtkit>,
-        registers: Vec<(usize, usize)>,
+        registers: Vec<(u64, usize)>,
         bandwidth: Option<BandwidthRegisters>,
         clock_frequency: u64,
         piodma_domain: Arc<DartDomain>,
@@ -748,7 +757,8 @@ impl Iomfb {
         };
         if !already_mapped {
             let page_size = self.piodma_domain.page_size();
-            if !(paddr.is_multiple_of(page_size) && (dva as usize).is_multiple_of(page_size)) {
+            let page_size = page_size as u64;
+            if !(paddr.is_multiple_of(page_size) && dva.is_multiple_of(page_size)) {
                 let output =
                     self.shared_slice_mut(input_offset + input_len, header.output_len as usize)?;
                 write_u32(output, 16, 22);
@@ -756,7 +766,12 @@ impl Iomfb {
             }
             if self
                 .piodma_domain
-                .map(dva, paddr, size, IommuMapFlags::READ | IommuMapFlags::WRITE)
+                .map(
+                    Iova::new(dva),
+                    PhysAddr::new(paddr),
+                    size,
+                    IommuMapFlags::READ | IommuMapFlags::WRITE,
+                )
                 .is_err()
             {
                 let output =
@@ -812,7 +827,7 @@ impl Iomfb {
             return Ok(());
         }
         self.piodma_domain
-            .unmap(dva, size)
+            .unmap(Iova::new(dva), size)
             .map_err(|_| "apple-dcp: PIODMA unmap failed")?;
         self.allocations[allocation_index].piodma_mapped = false;
         Ok(())
@@ -881,19 +896,19 @@ impl Iomfb {
             input[0..8]
                 .try_into()
                 .map_err(|_| "apple-dcp: invalid D452 paddr")?,
-        ) as usize;
+        );
         let size = u64::from_le_bytes(
             input[8..16]
                 .try_into()
                 .map_err(|_| "apple-dcp: invalid D452 size")?,
         ) as usize;
         let end = paddr
-            .checked_add(size)
+            .checked_add(size as u64)
             .ok_or("apple-dcp: D452 range overflow")?;
         if !self
             .registers
             .iter()
-            .any(|(start, length)| paddr >= *start && end <= start.saturating_add(*length))
+            .any(|(start, length)| paddr >= *start && end <= start.saturating_add(*length as u64))
         {
             return Err("apple-dcp: refusing D452 outside display registers");
         }
@@ -1061,6 +1076,35 @@ impl Iomfb {
         );
         if result != 0 {
             return Err("apple-dcp: IOMFB power_on failed");
+        }
+        Ok(())
+    }
+
+    /// Apply a panel brightness correction through the IOMFB service.
+    ///
+    /// The value is scaled to the fixed-point form the firmware expects.
+    ///
+    /// # Arguments
+    ///
+    /// * `percent` - Requested brightness percentage in the inclusive `0..=100` range.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` when the firmware accepted the correction.
+    pub fn set_brightness_correction(&mut self, percent: u8) -> Result<(), &'static str> {
+        if percent > 100 {
+            return Err("apple-dcp: brightness must be in the range 0..=100");
+        }
+        let value = (u32::from(percent) * BRIGHTNESS_CORRECTION_FULL) / 100;
+        let mut response = [0u8; 4];
+        self.call(
+            BRIGHTNESS_CORRECTION_TAG,
+            &value.to_le_bytes(),
+            &mut response,
+        )?;
+        let result = u32::from_le_bytes(response);
+        if result != 0 {
+            return Err("apple-dcp: IOMFB rejected the brightness correction");
         }
         Ok(())
     }

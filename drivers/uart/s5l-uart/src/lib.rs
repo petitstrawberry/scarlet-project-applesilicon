@@ -221,7 +221,7 @@ impl MemoryMappingOps for S5lUart {
         Err("Memory mapping not supported for UART")
     }
 
-    fn on_mapped(&self, _vaddr: usize, _paddr: usize, _length: usize, _offset: usize) {}
+    fn on_mapped(&self, _vaddr: usize, _paddr: u64, _length: usize, _offset: usize) {}
     fn on_unmapped(&self, _vaddr: usize, _length: usize) {}
 
     fn supports_mmap(&self) -> bool {
@@ -317,7 +317,7 @@ impl InterruptCapableDevice for S5lUart {
                 count += 1;
 
                 if count > 128 {
-                    scarlet::early_println!(
+                    scarlet::println!(
                         "[S5L] Warning: read limit reached in interrupt handler"
                     );
                     break;
@@ -360,7 +360,7 @@ unsafe impl Sync for S5lUart {}
 
 /// Probe an S5L UART, enabling optional UART and baud clocks before MMIO setup.
 fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
-    scarlet::early_println!("[S5L] probe: probing device {}", device.name());
+    scarlet::println!("[S5L] probe: probing device {}", device.name());
 
     let mem_resources: alloc::vec::Vec<_> = device
         .get_resources()
@@ -375,16 +375,16 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let size = mem_resources
         .get(0)
         .map(|r| r.end - r.start + 1)
-        .unwrap_or(0x1000);
+        .unwrap_or(0x1000) as usize;
 
-    scarlet::early_println!("[S5L] probe: paddr={:#x}, size={:#x}", paddr, size);
+    scarlet::println!("[S5L] probe: paddr={:#x}, size={:#x}", paddr, size);
 
     let base_addr = scarlet::vm::ioremap(paddr, size).map_err(|e| {
-        scarlet::early_println!("[S5L] probe: ioremap failed: {}", e);
+        scarlet::println!("[S5L] probe: ioremap failed: {}", e);
         e
     })?;
 
-    scarlet::early_println!("[S5L] probe: mapped to {:#x}", base_addr);
+    scarlet::println!("[S5L] probe: mapped to {:#x}", base_addr);
 
     let uart_clk = match DeviceManager::get_manager().resolve_clk(device, "uart") {
         Ok(handle) => {
@@ -392,17 +392,17 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             Some(handle)
         }
         Err(e) if is_probe_defer(e) || e == "clk: provider not found" => {
-            scarlet::early_println!("[S5L] uart clock provider not ready, deferring");
+            scarlet::println!("[S5L] uart clock provider not ready, deferring");
             return probe_defer();
         }
         Err(
             e @ ("clk: clock-names missing" | "clk: clocks missing" | "clk: clock name not found"),
         ) => {
-            scarlet::early_println!("[S5L] warning: uart clock unavailable: {}", e);
+            scarlet::println!("[S5L] warning: uart clock unavailable: {}", e);
             None
         }
         Err(e) => {
-            scarlet::early_println!("[S5L] uart clock lookup failed: {}", e);
+            scarlet::println!("[S5L] uart clock lookup failed: {}", e);
             return Err(e);
         }
     };
@@ -412,17 +412,17 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             Some(handle)
         }
         Err(e) if is_probe_defer(e) || e == "clk: provider not found" => {
-            scarlet::early_println!("[S5L] baud clock provider not ready, deferring");
+            scarlet::println!("[S5L] baud clock provider not ready, deferring");
             return probe_defer();
         }
         Err(
             e @ ("clk: clock-names missing" | "clk: clocks missing" | "clk: clock name not found"),
         ) => {
-            scarlet::early_println!("[S5L] warning: baud clock unavailable: {}", e);
+            scarlet::println!("[S5L] warning: baud clock unavailable: {}", e);
             None
         }
         Err(e) => {
-            scarlet::early_println!("[S5L] baud clock lookup failed: {}", e);
+            scarlet::println!("[S5L] baud clock lookup failed: {}", e);
             return Err(e);
         }
     };
@@ -450,27 +450,27 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
 
     if let Some(irq_res) = irq_resources.get(0) {
         let interrupt_id = irq_res.start as InterruptId;
-        scarlet::early_println!("[S5L] probe: interrupt ID={}", interrupt_id);
+        scarlet::println!("[S5L] probe: interrupt ID={}", interrupt_id);
 
         if let Err(e) = uart.enable_interrupts(interrupt_id) {
-            scarlet::early_println!("[S5L] probe: failed to enable interrupts: {}", e);
+            scarlet::println!("[S5L] probe: failed to enable interrupts: {}", e);
         } else {
-            scarlet::early_println!("[S5L] probe: interrupts enabled");
+            scarlet::println!("[S5L] probe: interrupts enabled");
 
             if let Err(e) = scarlet::interrupt::InterruptManager::global()
                 .register_interrupt_device(interrupt_id, uart.clone())
             {
-                scarlet::early_println!("[S5L] probe: failed to register interrupt device: {}", e);
+                scarlet::println!("[S5L] probe: failed to register interrupt device: {}", e);
             } else {
-                scarlet::early_println!("[S5L] probe: interrupt device registered");
+                scarlet::println!("[S5L] probe: interrupt device registered");
             }
         }
     } else {
-        scarlet::early_println!("[S5L] probe: no interrupt resource, polling mode");
+        scarlet::println!("[S5L] probe: no interrupt resource, polling mode");
     }
 
     let device_id = DeviceManager::get_manager().register_device(uart);
-    scarlet::early_println!("[S5L] probe: device registered with ID={}", device_id);
+    scarlet::println!("[S5L] probe: device registered with ID={}", device_id);
 
     Ok(())
 }
@@ -480,7 +480,7 @@ fn remove_fn(_device: &PlatformDeviceInfo) -> Result<(), &'static str> {
 }
 
 fn register_s5l_uart() {
-    scarlet::early_println!("[S5L] register_driver: registering S5L UART driver");
+    scarlet::println!("[S5L] register_driver: registering S5L UART driver");
 
     let driver = Box::new(PlatformDeviceDriver::new(
         "s5l-uart-driver",

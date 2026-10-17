@@ -497,7 +497,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .end
         .checked_sub(resource.start)
         .and_then(|v| v.checked_add(1))
-        .ok_or("apple-pinctrl: invalid memory resource")?;
+        .ok_or("apple-pinctrl: invalid memory resource")? as usize;
 
     let base = vm::ioremap(paddr, size).map_err(|_| "apple-pinctrl: ioremap failed")?;
 

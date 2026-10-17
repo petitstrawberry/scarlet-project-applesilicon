@@ -30,8 +30,8 @@ use scarlet::{
             register_playback_device_with_info,
         },
         dma::{
-            DmaBusWidth, DmaChannel, DmaController, DmaCyclicConfig, DmaDirection, DmaError,
-            DmaPeripheralConfig, DmaSpec,
+            DmaAddr, DmaBusWidth, DmaChannel, DmaController, DmaCyclicConfig, DmaDirection,
+            DmaError, DmaPeripheralConfig, DmaSpec,
         },
         manager::{DeviceManager, DriverPriority, probe_defer},
         platform::{
@@ -234,7 +234,7 @@ impl AudioPlaybackDevice for AppleDpAudio {
         let page_count = allocation_bytes / PAGE_SIZE;
         let bounce = ContiguousPages::new_aligned(page_count, DPA_DMA_GRANULE)
             .ok_or("apple-dpaudio: failed to allocate bounce ring")?;
-        if !bounce.as_paddr().is_multiple_of(DPA_DMA_GRANULE) {
+        if !bounce.as_paddr().is_multiple_of(DPA_DMA_GRANULE as u64) {
             return Err("apple-dpaudio: bounce ring is not DART-granule aligned");
         }
 
@@ -248,12 +248,12 @@ impl AudioPlaybackDevice for AppleDpAudio {
 
         let prepare_result = channel
             .prepare_cyclic(DmaCyclicConfig {
-                buffer_addr: bounce.as_paddr(),
+                buffer_addr: DmaAddr::new(bounce.as_paddr()),
                 buffer_len: dma_bytes,
                 period_len: period_bytes,
                 direction: DmaDirection::MemToDev,
                 peripheral: Some(DmaPeripheralConfig {
-                    addr: DPA_DMA_PERIPHERAL_ID,
+                    addr: DmaAddr::new(DPA_DMA_PERIPHERAL_ID as u64),
                     width: DmaBusWidth::Width4,
                     burst_len: DPA_DMA_BURST_LEN,
                 }),

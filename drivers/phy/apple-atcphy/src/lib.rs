@@ -27,7 +27,7 @@ use scarlet::{
         },
         reset::ResetController,
     },
-    early_println, println,
+    println,
 };
 
 // =============================================================================
@@ -847,7 +847,7 @@ impl AppleAtcPhy {
         self.core_power_off()?;
         self.setup_pipehandler();
         self.pipehandler_up = false;
-        early_println!("[apple-atcphy] bootloader state cleared; PIPE set to dummy");
+        println!("[apple-atcphy] bootloader state cleared; PIPE set to dummy");
         Ok(())
     }
 
@@ -2337,21 +2337,21 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     }
 
     let core_paddr = mem_resources[0].start;
-    let core_size = mem_resources[0].end - mem_resources[0].start + 1;
+    let core_size = (mem_resources[0].end - mem_resources[0].start + 1) as usize;
 
     let lpdptx_paddr = mem_resources[1].start;
-    let lpdptx_size = mem_resources[1].end - mem_resources[1].start + 1;
+    let lpdptx_size = (mem_resources[1].end - mem_resources[1].start + 1) as usize;
 
     let axi2af_paddr = mem_resources[2].start;
-    let axi2af_size = mem_resources[2].end - mem_resources[2].start + 1;
+    let axi2af_size = (mem_resources[2].end - mem_resources[2].start + 1) as usize;
 
     let usb2phy_paddr = mem_resources[3].start;
-    let usb2phy_size = mem_resources[3].end - mem_resources[3].start + 1;
+    let usb2phy_size = (mem_resources[3].end - mem_resources[3].start + 1) as usize;
 
     let pipehandler_paddr = mem_resources[4].start;
-    let pipehandler_size = mem_resources[4].end - mem_resources[4].start + 1;
+    let pipehandler_size = (mem_resources[4].end - mem_resources[4].start + 1) as usize;
 
-    early_println!(
+    println!(
         "[apple-atcphy] probing {} core={:#x} lpdptx={:#x} axi2af={:#x} usb2phy={:#x} ph={:#x}",
         device.name(),
         core_paddr,
@@ -2371,7 +2371,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .map_err(|_| "apple-atcphy: ioremap pipehandler failed")?;
 
     let mut phy = AppleAtcPhy::new(
-        core_paddr,
+        core_paddr as usize,
         core_base,
         lpdptx_base,
         axi2af_base,
@@ -2395,7 +2395,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         + phy.lane0_dp.len()
         + phy.lane1_dp.len();
     if tunable_count > 0 {
-        early_println!(
+        println!(
             "[apple-atcphy] loaded {} tunables (common={}/{}, axi2af={}, usb={}/{}, dp={}/{})",
             tunable_count,
             phy.common_a.len(),
@@ -2429,7 +2429,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     DeviceManager::get_manager()
         .register_reset_controller(phandle, provider as Arc<dyn ResetController>);
 
-    early_println!("[apple-atcphy] registered (id={})", _id);
+    println!("[apple-atcphy] registered (id={})", _id);
     Ok(())
 }
 

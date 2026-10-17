@@ -28,15 +28,15 @@ use scarlet::{
         events::InterruptCapableDevice,
         iommu::{
             DmaAddr as IommuDmaAddr, DmaContext, IommuDomainConfig, IommuDomainType, IommuMapFlags,
+            Iova, PhysAddr,
         },
         manager::{DeviceManager, DriverPriority},
         platform::{
             PlatformDeviceDriver, PlatformDeviceInfo, resource::PlatformDeviceResourceType,
         },
     },
-    early_println,
-    interrupt::{InterruptId, InterruptResult},
     println,
+    interrupt::{InterruptId, InterruptResult},
     sync::IrqGuard,
 };
 
@@ -431,16 +431,15 @@ impl AppleAdmac {
             .inner
             .dma_context
             .map_phys(
-                config.buffer_addr,
+                PhysAddr::new(config.buffer_addr.as_u64()),
                 config.buffer_len,
                 Self::map_flags(config.direction),
             )
             .map_err(|_| DmaError::HardwareError)?;
-        let dma_buffer_addr = usize::try_from(dma_addr).map_err(|_| DmaError::InvalidConfig)?;
 
         Ok((
             DmaCyclicConfig {
-                buffer_addr: dma_buffer_addr,
+                buffer_addr: dma_addr,
                 ..config
             },
             dma_addr,
@@ -466,14 +465,14 @@ impl AppleAdmac {
         }
         let addr = config
             .buffer_addr
-            .checked_add(byte_offset)
+            .checked_add(byte_offset as u64)
             .ok_or(DmaError::InvalidConfig)?;
         let buffer_end = config
             .buffer_addr
-            .checked_add(config.buffer_len)
+            .checked_add(config.buffer_len as u64)
             .ok_or(DmaError::InvalidConfig)?;
         if addr
-            .checked_add(config.period_len)
+            .checked_add(config.period_len as u64)
             .ok_or(DmaError::InvalidConfig)?
             > buffer_end
         {
@@ -481,8 +480,8 @@ impl AppleAdmac {
         }
 
         let desc_reg = Self::desc_write_reg(index);
-        self.write_reg(desc_reg, addr as u32);
-        self.write_reg(desc_reg, (addr >> 32) as u32);
+        self.write_reg(desc_reg, addr.as_u64() as u32);
+        self.write_reg(desc_reg, (addr.as_u64() >> 32) as u32);
         self.write_reg(desc_reg, config.period_len as u32);
         self.write_reg(desc_reg, FLAG_DESC_NOTIFY);
         Ok(())
@@ -1015,7 +1014,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .ok_or("apple-admac: no memory resource found")?;
 
     let paddr = mem_resource.start;
-    let size = mem_resource.end - mem_resource.start + 1;
+    let size = (mem_resource.end - mem_resource.start + 1) as usize;
     let base = scarlet::vm::ioremap(paddr, size).map_err(|_| "apple-admac: ioremap failed")?;
     let phandle = read_phandle(device)?;
     let channel_count = device
@@ -1040,7 +1039,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         device,
         IommuDomainConfig {
             domain_type: IommuDomainType::Dma,
-            iova_base: 0,
+            iova_base: Iova::ZERO,
             iova_size: 1u64 << 36,
         },
     )?;
@@ -1049,9 +1048,9 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             handle
                 .reset()
                 .map_err(|_| "apple-admac: failed to pulse reset")?;
-            early_println!("[apple-admac] probe: reset pulsed");
+            println!("[apple-admac] probe: reset pulsed");
         }
-        Err(e) => early_println!("[apple-admac] probe: reset unavailable: {}", e),
+        Err(e) => println!("[apple-admac] probe: reset unavailable: {}", e),
     }
     let irq_index = irq_output_index(device).unwrap_or_else(|| {
         device
@@ -1079,7 +1078,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     controller.set_interrupt_id(interrupt_id);
     DeviceManager::get_manager().register_dma_controller(phandle, controller);
 
-    early_println!(
+    println!(
         "[apple-admac] registered {} at paddr={:#x}, base={:#x}, channels={}, irq={}, sram=deferred",
         device.name(),
         paddr,

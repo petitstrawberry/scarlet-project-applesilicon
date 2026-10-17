@@ -21,7 +21,7 @@ use scarlet::{
         manager::{DeviceManager, DriverPriority, probe_defer},
         platform::{PlatformDeviceDriver, PlatformDeviceInfo},
     },
-    early_println,
+    println,
     time::udelay,
 };
 
@@ -556,7 +556,7 @@ fn resolve_gpio(device: &PlatformDeviceInfo, name: &str) -> Result<Option<TasGpi
             active_low: flags & 1 != 0,
         })),
         None => {
-            early_println!(
+            println!(
                 "[tas5770l] GPIO controller phandle {:#x} for {} is not ready, deferring",
                 phandle,
                 name
@@ -641,7 +641,7 @@ fn resolve_fixed_supply(
                     active_low,
                 }),
                 None => {
-                    early_println!(
+                    println!(
                         "[tas5770l] GPIO controller phandle {:#x} for {} regulator is not ready, deferring",
                         gpio_phandle,
                         name
@@ -653,7 +653,7 @@ fn resolve_fixed_supply(
         None => None,
     };
 
-    early_println!(
+    println!(
         "[tas5770l] resolved {} fixed regulator phandle={:#x}, gpio={}, startup-delay-us={}",
         name,
         phandle,
@@ -674,7 +674,7 @@ fn resolve_i2c_bus(device: &PlatformDeviceInfo) -> Result<(u32, Arc<dyn I2cBus>)
     match DeviceManager::get_manager().get_i2c_bus(bus_phandle) {
         Some(bus) => Ok((bus_phandle, bus)),
         None => {
-            early_println!(
+            println!(
                 "[tas5770l] I2C bus phandle {:#x} is not ready, deferring",
                 bus_phandle
             );
@@ -710,7 +710,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         sdout_zero_fill,
     ));
     if let Err(error) = codec.initialize() {
-        early_println!(
+        println!(
             "[tas5770l] initialization failed for phandle={:#x}, addr={:#x}: {:?}",
             phandle,
             address.raw(),
@@ -722,7 +722,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     DeviceManager::get_manager().register_audio_codec(phandle, audio_codec);
     TAS5770L_CODECS.lock().push(codec);
 
-    early_println!(
+    println!(
         "[tas5770l] registered {} at phandle={:#x}, bus-phandle={:#x}, addr={:#x}, sdz-supply={}, shutdown-gpio={}, reset-gpio={}, i-sense-slot={:?}, v-sense-slot={:?}, sdout-pull-down={}, sdout-zero-fill={}",
         device.name(),
         phandle,

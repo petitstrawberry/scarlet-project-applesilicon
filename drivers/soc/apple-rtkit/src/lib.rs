@@ -160,7 +160,7 @@ pub struct AppleRtkit {
 
 struct SyslogBuffer {
     ep: u8,
-    paddr: usize,
+    paddr: u64,
     dva: u64,
     pages: usize,
 }
@@ -876,7 +876,7 @@ impl AppleRtkit {
                     .dma_mapper
                     .as_ref()
                     .and_then(|mapper| mapper.translate(request_iova))
-                    .unwrap_or(0);
+                    .unwrap_or(0) as u64;
                 buffers.push(SyslogBuffer {
                     ep: msg.ep,
                     paddr,
@@ -1009,10 +1009,10 @@ impl RemoteProcessor for AppleRtkit {
         )))
     }
 
-    fn map_dma(&self, paddr: usize, size: usize) -> Result<u64, RemoteprocError> {
+    fn map_dma(&self, paddr: u64, size: usize) -> Result<u64, RemoteprocError> {
         match self.dma_mapper.as_ref() {
             Some(mapper) => mapper.map(paddr, size),
-            None => Ok(paddr as u64),
+            None => Ok(paddr),
         }
     }
 

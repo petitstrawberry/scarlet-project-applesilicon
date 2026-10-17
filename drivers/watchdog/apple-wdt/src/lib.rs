@@ -25,7 +25,7 @@ use scarlet::{
         },
         watchdog::{Watchdog, WatchdogError},
     },
-    driver_initcall, early_println,
+    driver_initcall, println,
 };
 
 const APPLE_WDT_WD1_CUR_TIME: usize = 0x10;
@@ -96,7 +96,7 @@ impl AppleWdt {
 
         // SAFETY: Same mapped register block as above. Readback confirms the posted write.
         let ctrl = unsafe { mmio::read32(self.ctrl_addr()) };
-        early_println!("[apple-wdt] WD1 control after disable = {:#x}", ctrl);
+        println!("[apple-wdt] WD1 control after disable = {:#x}", ctrl);
     }
 }
 
@@ -173,7 +173,7 @@ fn resolve_watchdog_clk(device: &PlatformDeviceInfo) -> Option<ClkHandle> {
     for name in ["wdt", "ref", "bus"] {
         if let Ok(clk) = manager.resolve_clk(device, name) {
             if let Err(error) = clk.prepare_enable() {
-                early_println!(
+                println!(
                     "[apple-wdt] warning: failed to enable {} clock: {:?}",
                     name,
                     error
@@ -195,8 +195,8 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .ok_or("Apple watchdog: no memory resource found")?;
 
     let paddr = mem_resource.start;
-    let size = mem_resource.end - mem_resource.start + 1;
-    early_println!(
+    let size = (mem_resource.end - mem_resource.start + 1) as usize;
+    println!(
         "[apple-wdt] probe {} at paddr={:#x}, size={:#x}",
         device.name(),
         paddr,
@@ -204,7 +204,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     );
 
     let base_addr = scarlet::vm::ioremap(paddr, size).map_err(|e| {
-        early_println!("[apple-wdt] ioremap failed: {}", e);
+        println!("[apple-wdt] ioremap failed: {}", e);
         e
     })?;
 
@@ -217,7 +217,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     watchdog.disable();
     DeviceManager::get_manager().register_watchdog(watchdog);
 
-    early_println!("[apple-wdt] watchdog disabled and registered");
+    println!("[apple-wdt] watchdog disabled and registered");
     Ok(())
 }
 

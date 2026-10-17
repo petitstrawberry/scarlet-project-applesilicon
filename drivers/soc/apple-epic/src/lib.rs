@@ -164,13 +164,13 @@ struct EpicDmaBuffer {
     /// Kernel virtual address of TX buffer (host → coprocessor).
     tx_virt: usize,
     /// CPU physical address of the TX buffer.
-    tx_paddr: usize,
+    tx_paddr: u64,
     /// Device virtual address of the TX buffer.
     tx_dva: u64,
     /// Kernel virtual address of RX buffer (coprocessor → host).
     rx_virt: usize,
     /// CPU physical address of the RX buffer.
-    rx_paddr: usize,
+    rx_paddr: u64,
     /// Device virtual address of the RX buffer.
     rx_dva: u64,
     remoteproc: Arc<dyn RemoteProcessor>,

@@ -313,7 +313,7 @@ fn dpxbar_resource(device: &PlatformDeviceInfo) -> Result<(usize, usize), &'stat
         .and_then(|value| value.checked_add(1))
         .ok_or("apple-dpxbar: invalid memory resource")?;
 
-    Ok((paddr, size))
+    Ok((paddr as usize, size as usize))
 }
 
 fn is_t8103(device: &PlatformDeviceInfo) -> bool {
@@ -325,7 +325,7 @@ fn is_t8103(device: &PlatformDeviceInfo) -> bool {
 
 fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let (paddr, size) = dpxbar_resource(device)?;
-    let base = vm::ioremap(paddr, size).map_err(|_| "apple-dpxbar: failed to map MMIO")?;
+    let base = vm::ioremap(paddr as u64, size).map_err(|_| "apple-dpxbar: failed to map MMIO")?;
 
     let mut dpxbar = AppleDpxbar::new(paddr, base, 2);
 
@@ -431,7 +431,7 @@ pub fn route_t8103_dpphy(crossbar_paddr: usize) -> Result<(), &'static str> {
 
     let mut registry = DPXBAR.lock();
     if registry.iter().all(|entry| entry.paddr != crossbar_paddr) {
-        let base = vm::ioremap(crossbar_paddr, T8103_CROSSBAR_SIZE)
+        let base = vm::ioremap(crossbar_paddr as u64, T8103_CROSSBAR_SIZE)
             .map_err(|_| "apple-dpxbar: failed to map t8103 ATC crossbar")?;
         let mut crossbar = AppleDpxbar::new(crossbar_paddr, base, 2);
         let before = read32(base, UNK_TUNABLE);

@@ -19,7 +19,7 @@ use scarlet::{
     device::{
         DeviceInfo,
         clk::ClkHandle,
-        iommu::{IommuDomainConfig, IommuDomainType},
+        iommu::{IommuDomainConfig, IommuDomainType, Iova},
         manager::{DeviceManager, DriverPriority, is_probe_defer, probe_defer},
         phy::{PhyError, PhyHandle, PhyMode, PhyOrientation},
         platform::{
@@ -28,7 +28,7 @@ use scarlet::{
         reset::ResetHandle,
         usb::{TypecOrientation, TypecPortStatus},
     },
-    early_println,
+    println,
     interrupt::InterruptId,
     sync::IrqSpinLock,
 };
@@ -181,13 +181,13 @@ impl AppleDwc3 {
     ///
     /// `Ok(())` when the controller initialization completed, otherwise a static error string.
     pub fn init(&mut self) -> Result<(), &'static str> {
-        early_println!("[apple-dwc3] initializing...");
+        println!("[apple-dwc3] initializing...");
 
         let (major, minor) = self.core.read_revision();
-        early_println!("[apple-dwc3] SNPSID revision: {}.{}", major, minor);
+        println!("[apple-dwc3] SNPSID revision: {}.{}", major, minor);
 
         let is_usb3 = self.core.is_usb3();
-        early_println!("[apple-dwc3] USB3 capable: {}", is_usb3);
+        println!("[apple-dwc3] USB3 capable: {}", is_usb3);
 
         self.core_soft_reset();
 
@@ -223,7 +223,7 @@ impl AppleDwc3 {
         self.core.write32(DWC3_GEVNTSIZ, GEVNTSIZ_INTMASK);
         self.core.write32(DWC3_GEVNTCOUNT, 0);
 
-        early_println!("[apple-dwc3] initialized (dr_mode={})", self.dr_mode);
+        println!("[apple-dwc3] initialized (dr_mode={})", self.dr_mode);
         Ok(())
     }
 
@@ -235,7 +235,7 @@ impl AppleDwc3 {
     pub fn enable_usb3_host_phy(&self) -> Result<(), &'static str> {
         if let Some(phy) = &self.usb3_phy {
             phy.set_mode(PhyMode::UsbHost).map_err(phy_error_to_str)?;
-            early_println!("[apple-dwc3] usb3-phy switched to host mode");
+            println!("[apple-dwc3] usb3-phy switched to host mode");
         }
         Ok(())
     }
@@ -291,9 +291,9 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .ok_or("apple-dwc3: no memory resource found")?;
 
     let paddr = mem_resource.start;
-    let size = mem_resource.end - mem_resource.start + 1;
+    let size = (mem_resource.end - mem_resource.start + 1) as usize;
 
-    early_println!(
+    println!(
         "[apple-dwc3] probing {} at paddr={:#x}, size={:#x}",
         device.name(),
         paddr,
@@ -306,17 +306,17 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             Some(handle)
         }
         Err(e) if is_probe_defer(e) || e == "clk: provider not found" => {
-            early_println!("[apple-dwc3] bus clock provider not ready, deferring");
+            println!("[apple-dwc3] bus clock provider not ready, deferring");
             return probe_defer();
         }
         Err(
             e @ ("clk: clock-names missing" | "clk: clocks missing" | "clk: clock name not found"),
         ) => {
-            early_println!("[apple-dwc3] warning: bus clock unavailable: {}", e);
+            println!("[apple-dwc3] warning: bus clock unavailable: {}", e);
             None
         }
         Err(e) => {
-            early_println!("[apple-dwc3] bus clock lookup failed: {}", e);
+            println!("[apple-dwc3] bus clock lookup failed: {}", e);
             return Err(e);
         }
     };
@@ -338,9 +338,9 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             let phy_phandle =
                 u32::from_be_bytes(bytes[offset..offset + 4].try_into().unwrap_or([0; 4]));
             if let Some(_phy) = get_atcphy_by_phandle(phy_phandle) {
-                early_println!("[apple-dwc3] ATC PHY ready (phandle={:#x})", phy_phandle);
+                println!("[apple-dwc3] ATC PHY ready (phandle={:#x})", phy_phandle);
             } else {
-                early_println!(
+                println!(
                     "[apple-dwc3] ATC PHY not yet registered, deferring (phandle={:#x})",
                     phy_phandle
                 );
@@ -356,7 +356,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         reset
             .assert()
             .map_err(|_| "apple-dwc3: failed to assert reset")?;
-        early_println!("[apple-dwc3] reset asserted");
+        println!("[apple-dwc3] reset asserted");
     }
 
     let usb2_phy = if is_host {
@@ -373,20 +373,20 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         apply_typec_orientation(phy, typec_status.map(|status| status.orientation))?;
         if let Some(mode) = typec_atc_mode(typec_status.as_ref())? {
             phy.set_mode(mode).map_err(phy_error_to_str)?;
-            early_println!(
+            println!(
                 "[apple-dwc3] usb3-phy selected {:?} before DWC3 startup",
                 mode
             );
         }
         phy.power_on().map_err(phy_error_to_str)?;
-        early_println!("[apple-dwc3] usb3-phy powered before reset deassert");
+        println!("[apple-dwc3] usb3-phy powered before reset deassert");
     }
 
     if let Some(reset) = &reset {
         reset
             .deassert()
             .map_err(|_| "apple-dwc3: failed to deassert reset")?;
-        early_println!("[apple-dwc3] reset deasserted after usb2 mode setup");
+        println!("[apple-dwc3] reset deasserted after usb2 mode setup");
     }
 
     let mut dwc3 = AppleDwc3::new(base_addr, dr_mode, usb2_phy, usb3_phy, reset, bus_clk);
@@ -406,7 +406,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             device,
             IommuDomainConfig {
                 domain_type: IommuDomainType::Dma,
-                iova_base: 0,
+                iova_base: Iova::ZERO,
                 iova_size: 1u64 << 36,
             },
         )?;
@@ -414,14 +414,14 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         if let Err(e) =
             scarlet::drivers::usb::xhci::bind_xhci_mmio(base_addr, interrupt_id, dma_context)
         {
-            early_println!("[apple-dwc3] xHCI bind failed: {}", e);
+            println!("[apple-dwc3] xHCI bind failed: {}", e);
             return Err(e);
         }
-        early_println!("[apple-dwc3] xHCI bound successfully");
+        println!("[apple-dwc3] xHCI bound successfully");
     }
 
     APPLE_DWC3.lock().push(dwc3);
-    early_println!("[apple-dwc3] registered");
+    println!("[apple-dwc3] registered");
 
     Ok(())
 }
@@ -448,7 +448,7 @@ fn log_typec_role_switch_status(
     }
 
     let Some(port) = DeviceManager::get_manager().get_typec_port_for_platform_device(device) else {
-        early_println!(
+        println!(
             "[apple-dwc3] Type-C role switch provider not ready for {}, deferring",
             device.name()
         );
@@ -456,7 +456,7 @@ fn log_typec_role_switch_status(
     };
 
     let status = port.status()?;
-    early_println!(
+    println!(
         "[apple-dwc3] Type-C {} status connected={} role={:?} orientation={:?} usb2={} usb3={} raw_status=0x{:08x} raw_power=0x{:08x} raw_data=0x{:08x}",
         port.name(),
         status.connected,
@@ -482,7 +482,7 @@ fn apply_typec_orientation(
     };
     phy.set_orientation(phy_orientation)
         .map_err(phy_error_to_str)?;
-    early_println!(
+    println!(
         "[apple-dwc3] usb3-phy orientation configured for {:?}",
         phy_orientation
     );
@@ -517,7 +517,7 @@ fn resolve_phy(
         Ok(phy) => phy,
         Err(e) if is_probe_defer(e) => return probe_defer(),
         Err(e @ ("phy: phys missing" | "phy: phy-names missing" | "phy: name not found")) => {
-            early_println!("[apple-dwc3] warning: {} unavailable: {}", name, e);
+            println!("[apple-dwc3] warning: {} unavailable: {}", name, e);
             return Ok(None);
         }
         Err(e) => return Err(e),
@@ -534,7 +534,7 @@ fn configure_phy_mode(
     let phy = resolve_phy(device, name)?;
     if let Some(phy) = &phy {
         phy.set_mode(mode).map_err(phy_error_to_str)?;
-        early_println!("[apple-dwc3] {} configured for {:?}", name, mode);
+        println!("[apple-dwc3] {} configured for {:?}", name, mode);
     }
     Ok(phy)
 }
@@ -544,7 +544,7 @@ fn resolve_reset(device: &PlatformDeviceInfo) -> Result<Option<ResetHandle>, &'s
         Ok(reset) => Ok(Some(reset)),
         Err(e) if is_probe_defer(e) => probe_defer(),
         Err(e @ ("reset: resets missing" | "reset: index out of range")) => {
-            early_println!("[apple-dwc3] warning: reset unavailable: {}", e);
+            println!("[apple-dwc3] warning: reset unavailable: {}", e);
             Ok(None)
         }
         Err(e) => Err(e),

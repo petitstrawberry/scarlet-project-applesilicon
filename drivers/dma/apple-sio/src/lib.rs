@@ -21,8 +21,8 @@ use scarlet::device::dma::{
     DmaError, DmaSpec,
 };
 use scarlet::device::iommu::{
-    DmaContext, IommuAttachment, IommuDomain, IommuDomainConfig, IommuDomainType, IommuMapFlags,
-    IommuStreamId,
+    DmaAddr, DmaContext, IommuAttachment, IommuDomain, IommuDomainConfig, IommuDomainType,
+    IommuMapFlags, IommuStreamId, Iova, PhysAddr,
 };
 use scarlet::device::manager::{DeviceManager, DriverPriority, probe_defer};
 use scarlet::device::platform::{
@@ -163,14 +163,14 @@ impl RemoteprocDmaMapper for SioDmaMapper {
         self.dma.mapping_granule()
     }
 
-    fn map(&self, paddr: usize, size: usize) -> Result<u64, RemoteprocError> {
+    fn map(&self, paddr: u64, size: usize) -> Result<u64, RemoteprocError> {
         self.dma
             .map_phys(
-                paddr,
+                PhysAddr::new(paddr),
                 size,
                 IommuMapFlags::READ | IommuMapFlags::WRITE | IommuMapFlags::COHERENT,
             )
-            .map(|address| address as u64)
+            .map(|address| address.as_u64())
             .map_err(|_| RemoteprocError::LoadFailed)
     }
 
@@ -181,14 +181,14 @@ impl RemoteprocDmaMapper for SioDmaMapper {
     }
 
     fn unmap(&self, dva: u64, size: usize) {
-        let _ = self.dma.unmap(dva, size);
+        let _ = self.dma.unmap(DmaAddr::new(dva), size);
     }
 }
 
 struct SioSharedMemory {
     vaddr: usize,
-    paddr: usize,
-    iova: u64,
+    paddr: u64,
+    iova: DmaAddr,
     allocation_size: usize,
     pages: usize,
     dma: DmaContext,
@@ -210,11 +210,11 @@ impl SioSharedMemory {
         arch::clean_dcache_to_poc_range(vaddr, allocation_size);
 
         let iova = match dma.map_phys(
-            paddr,
+            PhysAddr::new(paddr),
             allocation_size,
             IommuMapFlags::READ | IommuMapFlags::WRITE | IommuMapFlags::COHERENT,
         ) {
-            Ok(iova) => iova as u64,
+            Ok(iova) => iova,
             Err(_) => {
                 pmm::free_contiguous_pages(paddr, pages);
                 return Err("apple-sio: shared-memory IOMMU mapping failed");
@@ -260,7 +260,7 @@ impl Drop for SioSharedMemory {
 
 struct SioTransfer {
     config: DmaCyclicConfig,
-    dma_addr: u64,
+    dma_addr: DmaAddr,
     dma_len: usize,
     descriptor_slots: Vec<usize>,
     next_issue: usize,
@@ -964,7 +964,11 @@ impl DmaChannel for AppleSioChannel {
             .controller
             .inner
             .dma
-            .map_phys(config.buffer_addr, config.buffer_len, map_flags)
+            .map_phys(
+                PhysAddr::new(config.buffer_addr.as_u64()),
+                config.buffer_len,
+                map_flags,
+            )
             .map_err(|_| DmaError::HardwareError)?;
 
         let mut slots = Vec::with_capacity(periods);
@@ -983,7 +987,7 @@ impl DmaChannel for AppleSioChannel {
                     pad1: 0,
                     flag: 1,
                     unknown: 0,
-                    iova: dma_addr as u64 + (period * config.period_len) as u64,
+                    iova: dma_addr.as_u64() + (period * config.period_len) as u64,
                     size: config.period_len as u64,
                     pad2: 0,
                     pad3: 0,
@@ -1201,7 +1205,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     );
     let dma_config = IommuDomainConfig {
         domain_type: IommuDomainType::Dma,
-        iova_base: SIO_DYNAMIC_IOVA_BASE,
+        iova_base: Iova::new(SIO_DYNAMIC_IOVA_BASE),
         iova_size: SIO_DYNAMIC_IOVA_SIZE,
     };
     let dma = DmaContext::from_iommu_attachments(
@@ -1255,7 +1259,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             0,
             MSG_SETUP,
             1,
-            (inner.shared.iova >> 12) as u32,
+            (inner.shared.iova.as_u64() >> 12) as u32,
         ))
         .map_err(|_| "apple-sio: shared-memory address setup failed")?
     {

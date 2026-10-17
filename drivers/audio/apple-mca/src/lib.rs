@@ -29,8 +29,8 @@ use scarlet::{
         },
         clk::ClkHandle,
         dma::{
-            DmaBusWidth, DmaChannel, DmaCyclicConfig, DmaDirection, DmaError, DmaPeripheralConfig,
-            DmaSpec,
+            DmaAddr, DmaBusWidth, DmaChannel, DmaCyclicConfig, DmaDirection, DmaError,
+            DmaPeripheralConfig, DmaSpec,
         },
         fdt::FdtManager,
         manager::{DeviceManager, DriverPriority, probe_defer},
@@ -39,7 +39,7 @@ use scarlet::{
         },
         power::{PowerDomain, PowerManager},
     },
-    early_println, println,
+    println,
     sync::IrqGuard,
 };
 
@@ -120,7 +120,7 @@ struct AppleMcaPlaybackCodec {
 struct AppleMcaStream {
     channel: Arc<dyn DmaChannel>,
     params: AudioPcmParams,
-    buffer_paddr: usize,
+    buffer_paddr: u64,
     buffer_bytes: usize,
     period_bytes: usize,
     period_count: usize,
@@ -845,12 +845,12 @@ impl AudioPlaybackDevice for AppleMca {
             let burst_len = (params.channels as usize).min(4).max(1);
             channel
                 .prepare_cyclic(DmaCyclicConfig {
-                    buffer_addr: stream.buffer_paddr,
+                    buffer_addr: DmaAddr::new(stream.buffer_paddr),
                     buffer_len: buffer_bytes,
                     period_len: period_bytes,
                     direction: DmaDirection::MemToDev,
                     peripheral: Some(DmaPeripheralConfig {
-                        addr: 1,
+                        addr: DmaAddr::new(1),
                         width: Self::dma_width(params)?,
                         burst_len,
                     }),
@@ -1151,12 +1151,12 @@ impl AudioPlaybackDevice for AppleMcaOutput {
             let burst_len = (params.channels as usize).min(4).max(1);
             channel
                 .prepare_cyclic(DmaCyclicConfig {
-                    buffer_addr: stream.buffer_paddr,
+                    buffer_addr: DmaAddr::new(stream.buffer_paddr),
                     buffer_len: buffer_bytes,
                     period_len: period_bytes,
                     direction: DmaDirection::MemToDev,
                     peripheral: Some(DmaPeripheralConfig {
-                        addr: 1,
+                        addr: DmaAddr::new(1),
                         width: AppleMca::dma_width(params)?,
                         burst_len,
                     }),
@@ -1445,7 +1445,7 @@ fn map_resource(device: &PlatformDeviceInfo, index: usize) -> Result<(usize, usi
         .nth(index)
         .ok_or("apple-mca: missing memory resource")?;
     let paddr = resource.start;
-    let size = resource.end - resource.start + 1;
+    let size = (resource.end - resource.start + 1) as usize;
     let base = scarlet::vm::ioremap(paddr, size).map_err(|_| "apple-mca: ioremap failed")?;
 
     Ok((base, size))
@@ -1457,9 +1457,9 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             handle
                 .reset()
                 .map_err(|_| "apple-mca: failed to pulse reset")?;
-            early_println!("[apple-mca] probe: audio_p reset pulsed");
+            println!("[apple-mca] probe: audio_p reset pulsed");
         }
-        Err(e) => early_println!("[apple-mca] probe: reset unavailable: {}", e),
+        Err(e) => println!("[apple-mca] probe: reset unavailable: {}", e),
     }
 
     let phandle = read_phandle(device)?;

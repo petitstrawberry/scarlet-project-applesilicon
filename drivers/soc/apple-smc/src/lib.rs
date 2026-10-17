@@ -21,7 +21,7 @@ use scarlet::device::manager::{DeviceManager, DriverPriority, PROBE_DEFER};
 use scarlet::device::nvmem::NvmemCell;
 use scarlet::device::platform::resource::PlatformDeviceResourceType;
 use scarlet::device::platform::{PlatformDeviceDriver, PlatformDeviceInfo};
-use scarlet::early_println;
+use scarlet::println;
 use scarlet::sync::IrqSpinLock;
 use scarlet::time;
 use scarlet::vm;
@@ -331,11 +331,11 @@ fn seed_wall_clock(smc: &AppleSmc, rtc_offset: &NvmemCell) -> Result<(), &'stati
 
     match time::initialize_wall_clock_from_rtc_sample(epoch_ns, mono_before, mono_after) {
         Ok(()) => {
-            early_println!("[apple-smc] seeded wall clock from SMC RTC");
+            println!("[apple-smc] seeded wall clock from SMC RTC");
             Ok(())
         }
         Err("wall clock already initialized") => {
-            early_println!("[apple-smc] wall clock already initialized");
+            println!("[apple-smc] wall clock already initialized");
             Ok(())
         }
         Err(error) => Err(error),
@@ -357,7 +357,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .end
         .checked_sub(sram.start)
         .and_then(|value| value.checked_add(1))
-        .ok_or("apple-smc: invalid SRAM resource")?;
+        .ok_or("apple-smc: invalid SRAM resource")? as usize;
     let sram_vaddr = vm::ioremap(sram_paddr, sram_size).map_err(|_| "apple-smc: ioremap failed")?;
 
     let fdt = FdtManager::get_manager()
@@ -367,12 +367,17 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let rtc_offset = rtc_offset_cell(&smc_node)?;
 
     let rtkit = AppleRtkit::new(asc);
-    let smc = Arc::new(AppleSmc::new(rtkit, sram_paddr, sram_vaddr, sram_size));
+    let smc = Arc::new(AppleSmc::new(
+        rtkit,
+        sram_paddr as usize,
+        sram_vaddr,
+        sram_size,
+    ));
     smc.boot()?;
     seed_wall_clock(&smc, &rtc_offset)?;
     SMC_REGISTRY.lock().push(smc);
 
-    early_println!(
+    println!(
         "[apple-smc] probed {} SRAM={:#x}",
         device.name(),
         sram_paddr

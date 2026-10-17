@@ -24,7 +24,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::mem;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use scarlet::device::graphics::output::{DisplayOutput, DisplayRegion};
 use scarlet::device::graphics::{FramebufferConfig, GraphicsDevice, PixelFormat};
@@ -154,7 +154,7 @@ fn device_phandle(device: &PlatformDeviceInfo) -> Option<u32> {
     property_phandle(device, "phandle").or_else(|| property_phandle(device, "linux,phandle"))
 }
 
-fn phandle_reg(phandle: u32, index: usize) -> Option<(usize, usize)> {
+fn phandle_reg(phandle: u32, index: usize) -> Option<(u64, usize)> {
     let fdt = scarlet::device::fdt::FdtManager::get_manager().get_fdt()?;
     for node in fdt.all_nodes() {
         let node_phandle = node
@@ -165,7 +165,7 @@ fn phandle_reg(phandle: u32, index: usize) -> Option<(usize, usize)> {
             continue;
         }
         let region = node.reg()?.nth(index)?;
-        return Some((region.starting_address as usize, region.size.unwrap_or(0)));
+        return Some((region.starting_address as u64, region.size.unwrap_or(0)));
     }
     None
 }
@@ -200,7 +200,7 @@ fn device_clock_frequency(device: &PlatformDeviceInfo) -> u64 {
 
 fn iomfb_registers(
     device: &PlatformDeviceInfo,
-) -> Result<(Vec<(usize, usize)>, Option<BandwidthRegisters>), &'static str> {
+) -> Result<(Vec<(u64, usize)>, Option<BandwidthRegisters>), &'static str> {
     let mut registers = device
         .get_resources()
         .iter()
@@ -211,7 +211,7 @@ fn iomfb_registers(
                 .end
                 .checked_sub(resource.start)
                 .and_then(|length| length.checked_add(1))
-                .ok_or("apple-dcp: invalid display register resource")?;
+                .ok_or("apple-dcp: invalid display register resource")? as usize;
             Ok((resource.start, size))
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
@@ -245,7 +245,7 @@ fn iomfb_registers(
         }
         let resource =
             phandle_reg(phandle, reg).ok_or("apple-dcp: bw-doorbell resource not found")?;
-        doorbell = resource.0 as u64;
+        doorbell = resource.0;
         registers.push(resource);
         let dcp_index = device
             .property("apple,dcp-index")
@@ -257,7 +257,7 @@ fn iomfb_registers(
     Ok((
         registers,
         Some(BandwidthRegisters {
-            scratch: scratch_resource.0.saturating_add(scratch_offset) as u64,
+            scratch: scratch_resource.0.saturating_add(scratch_offset as u64),
             doorbell,
             doorbell_bit,
         }),
@@ -394,8 +394,8 @@ impl RemoteprocDmaMapper for DcpDmaMapper {
         self.page_size
     }
 
-    fn map(&self, paddr: usize, size: usize) -> Result<u64, RemoteprocError> {
-        if size == 0 || !paddr.is_multiple_of(self.page_size) {
+    fn map(&self, paddr: u64, size: usize) -> Result<u64, RemoteprocError> {
+        if size == 0 || !paddr.is_multiple_of(self.page_size as u64) {
             return Err(RemoteprocError::LoadFailed);
         }
         let size = size
@@ -420,7 +420,7 @@ impl RemoteprocDmaMapper for DcpDmaMapper {
         }
         let mut table = self.table.lock();
         table
-            .map_contiguous(iova, paddr, size, DCP_DART_FLAGS)
+            .map_contiguous(iova, paddr as usize, size, DCP_DART_FLAGS)
             .map_err(|_| RemoteprocError::LoadFailed)?;
         self.dart
             .sync_page_tables()
@@ -633,6 +633,12 @@ pub struct AppleDcpGraphics {
     _display_table: Arc<IrqSpinLock<DartPageTable>>,
     _piodma_domain: Arc<DartDomain>,
     external_mirror: AtomicBool,
+    /// Brightness level last accepted by the DCP firmware.
+    ///
+    /// The IOMFB brightness method is write-only, so the driver reports the
+    /// accepted level back instead of querying the panel. The firmware boots at
+    /// full brightness, which is why the cache starts at 100.
+    brightness_percent: AtomicU8,
 }
 
 impl AppleDcpGraphics {
@@ -733,7 +739,7 @@ impl GraphicsDevice for AppleDcpGraphics {
         Ok(self.config.clone())
     }
 
-    fn get_framebuffer_address(&self) -> Result<usize, &'static str> {
+    fn get_framebuffer_address(&self) -> Result<u64, &'static str> {
         let front = self.state.lock().front;
         Ok(self.scanout[front ^ 1].as_paddr())
     }
@@ -741,7 +747,7 @@ impl GraphicsDevice for AppleDcpGraphics {
     fn present_framebuffer_region(
         &self,
         config: &FramebufferConfig,
-        physical_addr: usize,
+        physical_addr: u64,
         _region: DisplayRegion,
     ) -> Result<(), &'static str> {
         let mut state = self.state.lock();
@@ -786,7 +792,7 @@ impl GraphicsDevice for AppleDcpGraphics {
     fn get_scanout_buffer_info(
         &self,
         index: usize,
-    ) -> Result<(FramebufferConfig, usize), &'static str> {
+    ) -> Result<(FramebufferConfig, u64), &'static str> {
         let scanout = self
             .scanout
             .get(index)
@@ -835,6 +841,38 @@ impl GraphicsDevice for AppleDcpGraphics {
     }
 
     fn init_graphics(&self) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    /// Report the brightness level last accepted by the DCP firmware.
+    ///
+    /// # Returns
+    ///
+    /// The cached brightness percentage in the inclusive `0..=100` range.
+    fn get_brightness_percent(&self) -> Result<u8, &'static str> {
+        Ok(self.brightness_percent.load(Ordering::Acquire))
+    }
+
+    /// Apply a panel brightness level through the DCP IOMFB service.
+    ///
+    /// # Arguments
+    ///
+    /// * `percent` - Requested brightness percentage in the inclusive `0..=100` range.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` after the firmware accepts the new level. The cached value is
+    /// only updated when the firmware accepts it, so a failed request cannot
+    /// report a level the panel is not actually using.
+    fn set_brightness_percent(&self, percent: u8) -> Result<(), &'static str> {
+        if percent > 100 {
+            return Err("apple-dcp: brightness must be in the range 0..=100");
+        }
+        {
+            let mut state = self.state.lock();
+            state.iomfb.set_brightness_correction(percent)?;
+        }
+        self.brightness_percent.store(percent, Ordering::Release);
         Ok(())
     }
 
@@ -1064,13 +1102,13 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     for (index, scanout) in [&scanout0, &scanout1].iter().enumerate() {
         dcp_table.lock().map_contiguous(
             scanout_iova[index],
-            scanout.as_paddr(),
+            scanout.as_paddr() as usize,
             allocation_size,
             DCP_DART_FLAGS,
         )?;
         display_table.lock().map_contiguous(
             scanout_iova[index],
-            scanout.as_paddr(),
+            scanout.as_paddr() as usize,
             allocation_size,
             DCP_DART_FLAGS,
         )?;
@@ -1086,8 +1124,8 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         match configure_mirror_scanouts(
             &config,
             [
-                (scanout0.as_paddr(), allocation_size),
-                (scanout1.as_paddr(), allocation_size),
+                (scanout0.as_paddr() as usize, allocation_size),
+                (scanout1.as_paddr() as usize, allocation_size),
             ],
         ) {
             Ok(()) => true,
@@ -1152,6 +1190,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         _display_table: display_table,
         _piodma_domain: piodma_domain,
         external_mirror: AtomicBool::new(external_mirror),
+        brightness_percent: AtomicU8::new(100),
     });
     let device_id = DeviceManager::get_manager()
         .register_device_with_name(alloc::string::String::from("apple-dcp"), graphics.clone());

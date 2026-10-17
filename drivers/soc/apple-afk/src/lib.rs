@@ -17,7 +17,7 @@ use core::mem;
 use scarlet::device::remoteproc::{
     RemoteProcessor, RemoteprocError, RemoteprocMessage, RemoteprocService, RemoteprocServiceId,
 };
-use scarlet::early_println;
+use scarlet::println;
 use scarlet::mem::pmm;
 use scarlet::time;
 use scarlet::vm;
@@ -149,7 +149,7 @@ struct AfkSharedBuffer {
     /// Kernel virtual address.
     virt: *mut u8,
     /// CPU physical address backing the shared mapping.
-    paddr: usize,
+    paddr: u64,
     /// Device virtual address sent to the coprocessor.
     dva: u64,
     /// Total buffer size in bytes.
@@ -314,7 +314,7 @@ impl AfkEndpoint {
         self.wait_rbep_type(RBEP_START_ACK)?;
 
         self.started = true;
-        early_println!("[apple-afk] ep {}: started", self.ep);
+        println!("[apple-afk] ep {}: started", self.ep);
         Ok(())
     }
 
@@ -533,7 +533,7 @@ impl AfkEndpoint {
         self.send_rbep(RBEP_SHUTDOWN, 0)?;
         let _ = self.wait_rbep_type(RBEP_SHUTDOWN_ACK);
         self.started = false;
-        early_println!("[apple-afk] ep {}: shutdown", self.ep);
+        println!("[apple-afk] ep {}: shutdown", self.ep);
         Ok(())
     }
 
@@ -570,7 +570,7 @@ impl AfkEndpoint {
                     if rbep_type(msg) == expected {
                         return Ok(msg);
                     }
-                    early_println!(
+                    println!(
                         "[apple-afk] ep {}: unexpected msg type={:#x} during handshake",
                         self.ep,
                         rbep_type(msg)
@@ -615,7 +615,7 @@ impl AfkEndpoint {
             }
         };
 
-        early_println!(
+        println!(
             "[apple-afk] ep {}: shared buffer {} bytes at paddr={:#x}, dva={:#x}",
             self.ep,
             size,
@@ -666,7 +666,7 @@ impl AfkEndpoint {
                                 rx_done = true;
                             }
                             _ => {
-                                early_println!(
+                                println!(
                                     "[apple-afk] ep {}: unexpected type={:#x}",
                                     self.ep,
                                     rbep_type(msg)
@@ -725,7 +725,7 @@ impl AfkEndpoint {
         rb.bufsz = hdr_bufsz as u32;
         rb.ready = true;
 
-        early_println!(
+        println!(
             "[apple-afk] ep {}: {} ring buffer at +{:#x}, data={:#x} bytes",
             label,
             label,
@@ -788,7 +788,7 @@ impl AfkEndpoint {
         while let Ok(Some(msg)) = self.recv_rbep() {
             let msg_type = rbep_type(msg);
             if msg_type != RBEP_RECV {
-                early_println!(
+                println!(
                     "[apple-afk] ep {}: unexpected runtime RBEP type={:#x}",
                     self.ep,
                     msg_type
@@ -819,7 +819,7 @@ impl Drop for AfkEndpoint {
             self.remoteproc.unmap_dma(shared.dva, shared.size);
             let pages = (shared.size + 4095) / 4096;
             pmm::free_contiguous_pages(shared.paddr, pages);
-            early_println!(
+            println!(
                 "[apple-afk] ep {}: freed shared buffer at {:#x}",
                 self.ep,
                 shared.paddr

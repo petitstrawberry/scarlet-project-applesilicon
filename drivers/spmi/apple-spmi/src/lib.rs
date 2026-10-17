@@ -21,7 +21,7 @@ use scarlet::device::manager::{DeviceManager, DriverPriority};
 use scarlet::device::nvmem::{NvmemError, NvmemProvider};
 use scarlet::device::platform::resource::PlatformDeviceResourceType;
 use scarlet::device::platform::{PlatformDeviceDriver, PlatformDeviceInfo};
-use scarlet::early_println;
+use scarlet::println;
 use scarlet::sync::IrqSpinLock;
 use scarlet::time;
 use scarlet::vm;
@@ -236,7 +236,7 @@ fn register_nvmem_provider(
     let phandle = manager.phandle_for_fdt_node(node);
     let provider = Arc::new(AppleSpmiNvmem::new(Arc::clone(spmi), sid, base_addr, size));
     manager.register_nvmem_provider(phandle, provider);
-    early_println!(
+    println!(
         "[apple-spmi] registered nvmem {} sid={:#x} base={:#x} size={:#x} phandle={:#x}",
         node.name,
         sid,
@@ -294,7 +294,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .end
         .checked_sub(resource.start)
         .and_then(|value| value.checked_add(1))
-        .ok_or("apple-spmi: invalid memory resource")?;
+        .ok_or("apple-spmi: invalid memory resource")? as usize;
     let base = vm::ioremap(paddr, size).map_err(|_| "apple-spmi: ioremap failed")?;
     let spmi = Arc::new(AppleSpmi::new(base));
 
@@ -307,7 +307,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         find_platform_node(fdt, device).ok_or("apple-spmi: FDT node not found")?;
     register_pmu_nvmem_nodes(&spmi, &controller_node);
 
-    early_println!("[apple-spmi] probed {} paddr={:#x}", device.name(), paddr);
+    println!("[apple-spmi] probed {} paddr={:#x}", device.name(), paddr);
     Ok(())
 }
 

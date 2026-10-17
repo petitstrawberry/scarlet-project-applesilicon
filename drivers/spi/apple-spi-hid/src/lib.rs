@@ -20,7 +20,7 @@ use scarlet::device::input::syn_codes::SYN_REPORT;
 use scarlet::device::manager::{DeviceManager, DriverPriority, probe_defer};
 use scarlet::device::platform::{PlatformDeviceDriver, PlatformDeviceInfo};
 use scarlet::device::spi::{SpiBus, SpiError, SpiTransfer};
-use scarlet::early_println;
+use scarlet::println;
 use scarlet::interrupt::{InterruptId, InterruptResult};
 use scarlet::time::udelay;
 
@@ -349,7 +349,7 @@ impl AppleSpiHidTransport {
             transfers[1].data[3],
         ]);
         if status != STATUS_OK {
-            early_println!(
+            println!(
                 "apple-spi-hid: status mismatch after write: {:#010x}",
                 status
             );
@@ -366,7 +366,7 @@ impl AppleSpiHidTransport {
         seg.delay_after_us = SPI_READ_CS_HOLD_US;
         if let Err(err) = self.spi_bus.transfer(core::slice::from_mut(&mut seg)) {
             if PACKET_LOGS.fetch_add(1, Ordering::Relaxed) < PACKET_LOG_LIMIT {
-                early_println!(
+                println!(
                     "apple-spi-hid: read packet transfer failed: {:?} irq_value={:?} irq_active={} bus_speed={}",
                     err,
                     self.irq_line_value(),
@@ -393,7 +393,7 @@ impl AppleSpiHidTransport {
             if SPI_HID_VERBOSE_TRACE
                 && PACKET_LOGS.fetch_add(1, Ordering::Relaxed) < PACKET_LOG_LIMIT
             {
-                early_println!(
+                println!(
                     "apple-spi-hid: packet flags={:#x} dev={:#x} offset={} remain={} len={} crc_ok={} data={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
                     packet[0],
                     packet[1],
@@ -412,7 +412,7 @@ impl AppleSpiHidTransport {
                 );
             }
             if expected_crc != packet_crc {
-                early_println!(
+                println!(
                     "apple-spi-hid: packet crc mismatch flags={:#x} dev={:#x} expected={:#06x} got={:#06x}",
                     packet[0],
                     packet[1],
@@ -473,7 +473,7 @@ impl AppleSpiHidTransport {
     fn mark_booted(&self) {
         let mut booted = self.booted.lock();
         if !*booted {
-            early_println!("apple-spi-hid: boot packet received");
+            println!("apple-spi-hid: boot packet received");
             *booted = true;
         }
     }
@@ -546,7 +546,7 @@ impl AppleSpiHidTransport {
             }
 
             if PACKET_LOGS.fetch_add(1, Ordering::Relaxed) < PACKET_LOG_LIMIT {
-                early_println!(
+                println!(
                     "apple-spi-hid: unexpected packet while waiting boot flags={:#x} dev={:#x} len={}",
                     flags,
                     device,
@@ -624,27 +624,27 @@ impl AppleSpiHidTransport {
     fn power_on(&self) -> Result<(), &'static str> {
         if let Some(ref gpio) = self.spien_gpio.1 {
             let pin = self.spien_gpio.0;
-            early_println!(
+            println!(
                 "apple-spi-hid: spien before reset pin={} value={}",
                 pin,
                 gpio.get_value(pin)
             );
             gpio.set_direction_output(pin, true);
-            early_println!(
+            println!(
                 "apple-spi-hid: spien asserted pin={} value={}",
                 pin,
                 gpio.get_value(pin)
             );
             udelay(5_000);
             gpio.set_value(pin, false);
-            early_println!(
+            println!(
                 "apple-spi-hid: spien deasserted pin={} value={}",
                 pin,
                 gpio.get_value(pin)
             );
             udelay(5_000);
             gpio.set_value(pin, true);
-            early_println!(
+            println!(
                 "apple-spi-hid: spien reasserted pin={} value={}",
                 pin,
                 gpio.get_value(pin)
@@ -667,7 +667,7 @@ impl AppleSpiHidTransport {
 
         self.finish_initialization_requests()?;
         *self.ready.lock() = true;
-        early_println!("apple-spi-hid: initialized");
+        println!("apple-spi-hid: initialized");
         Ok(())
     }
 
@@ -892,7 +892,7 @@ impl AppleSpiHidTransport {
             {
                 let abs_x = i16::from_le_bytes([finger[FINGER_ABS_X], finger[FINGER_ABS_X + 1]]);
                 let abs_y = i16::from_le_bytes([finger[FINGER_ABS_Y], finger[FINGER_ABS_Y + 1]]);
-                early_println!(
+                println!(
                     "tp: nf={} tm={} ax={} ay={} f0={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
                     finger_count,
                     touch_major,
@@ -957,7 +957,7 @@ impl AppleSpiHidTransport {
 
     fn handle_input_report(&self, device_id: u8, report: &[u8]) {
         if SPI_HID_VERBOSE_TRACE && REPORT_LOGS.fetch_add(1, Ordering::Relaxed) < REPORT_LOG_LIMIT {
-            early_println!(
+            println!(
                 "apple-spi-hid: input report dev={} len={} data={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
                 device_id,
                 report.len(),
@@ -1016,7 +1016,7 @@ impl AppleSpiHidTransport {
         }
 
         if SPI_HID_VERBOSE_TRACE && IRQ_LOGS.fetch_add(1, Ordering::Relaxed) < IRQ_LOG_LIMIT {
-            early_println!(
+            println!(
                 "apple-spi-hid: deferred irq value={:?} active={} booted={} ready=true",
                 self.irq_line_value(),
                 self.irq_line_active(),
@@ -1025,7 +1025,7 @@ impl AppleSpiHidTransport {
         }
         if let Err(error) = self.service_pending_reads() {
             if IRQ_LOGS.fetch_add(1, Ordering::Relaxed) < IRQ_LOG_LIMIT {
-                early_println!("apple-spi-hid: deferred IRQ service failed: {:?}", error);
+                println!("apple-spi-hid: deferred IRQ service failed: {:?}", error);
             }
         }
 
@@ -1070,7 +1070,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let spi_bus = match DeviceManager::get_manager().get_spi_bus(parent_ph) {
         Some(bus) => bus,
         None => {
-            early_println!("[apple-spi-hid] SPI bus not yet registered, deferring");
+            println!("[apple-spi-hid] SPI bus not yet registered, deferring");
             return probe_defer();
         }
     };
@@ -1091,7 +1091,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
                 match gpio {
                     Some(controller) => (pin, Some(controller)),
                     None => {
-                        early_println!(
+                        println!(
                             "[apple-spi-hid] SPIEN GPIO controller {} not yet registered, deferring",
                             phandle
                         );
@@ -1118,7 +1118,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
                 match gpio {
                     Some(controller) => (pin, Some(controller)),
                     None => {
-                        early_println!(
+                        println!(
                             "[apple-spi-hid] IRQ GPIO controller {} not yet registered, deferring",
                             phandle
                         );
@@ -1150,7 +1150,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let irq_pin = transport.irq_gpio.0;
     irq_gpio.set_direction_input(irq_pin);
     if !irq_gpio.request_irq(irq_pin, irq_trigger, transport.clone()) {
-        early_println!(
+        println!(
             "[apple-spi-hid] failed to register IRQ on pin {}, deferring",
             irq_pin
         );
@@ -1158,7 +1158,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     }
     irq_gpio.disable_irq(irq_pin);
 
-    early_println!(
+    println!(
         "apple-spi-hid: waiting for boot packet with IRQ masked cs={} max_freq={} spien_pin={} irq_pin={} irq_trigger={:?} irq_value={} irq_active={}",
         cs,
         max_freq,
@@ -1173,20 +1173,20 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         return Err(err);
     }
 
-    early_println!(
+    println!(
         "apple-spi-hid: power-on done irq_value={} irq_active={}",
         irq_gpio.get_value(irq_pin),
         transport.irq_line_active()
     );
 
     if let Err(err) = transport.wait_for_boot_packet() {
-        early_println!("apple-spi-hid: boot packet not received: {:?}", err);
+        println!("apple-spi-hid: boot packet not received: {:?}", err);
         irq_gpio.free_irq(irq_pin);
         return Err("apple-spi-hid: boot packet not received");
     }
 
     if let Err(err) = transport.finish_initialization() {
-        early_println!("apple-spi-hid: initialization failed: {:?}", err);
+        println!("apple-spi-hid: initialization failed: {:?}", err);
         irq_gpio.free_irq(irq_pin);
         return Err("apple-spi-hid: initialization failed");
     }
@@ -1204,7 +1204,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     ensure_repeat_worker_started();
 
     transport.enable_device_irq();
-    early_println!("apple-spi-hid: runtime IRQ enabled");
+    println!("apple-spi-hid: runtime IRQ enabled");
     Ok(())
 }
 

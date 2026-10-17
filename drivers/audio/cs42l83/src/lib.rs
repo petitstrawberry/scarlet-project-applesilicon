@@ -17,7 +17,7 @@ use scarlet::{
         manager::{DeviceManager, DriverPriority, probe_defer},
         platform::{PlatformDeviceDriver, PlatformDeviceInfo},
     },
-    early_println,
+    println,
     time::udelay,
 };
 
@@ -863,7 +863,7 @@ fn resolve_gpio(device: &PlatformDeviceInfo, name: &str) -> Result<Option<CsGpio
             active_low: flags & 1 != 0,
         })),
         None => {
-            early_println!(
+            println!(
                 "[cs42l83] GPIO controller phandle {:#x} for {} is not ready, deferring",
                 phandle,
                 name
@@ -880,7 +880,7 @@ fn resolve_i2c_bus(device: &PlatformDeviceInfo) -> Result<(u32, Arc<dyn I2cBus>)
     match DeviceManager::get_manager().get_i2c_bus(bus_phandle) {
         Some(bus) => Ok((bus_phandle, bus)),
         None => {
-            early_println!(
+            println!(
                 "[cs42l83] I2C bus phandle {:#x} is not ready, deferring",
                 bus_phandle
             );
@@ -898,7 +898,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let has_reset_gpio = reset_gpio.is_some();
     let codec = Arc::new(Cs42l83::new(bus, address, bus_phandle, reset_gpio));
     let revision = codec.initialize().map_err(|_| {
-        early_println!(
+        println!(
             "[cs42l83] initialization failed for phandle={:#x}, addr={:#x}",
             phandle,
             address.raw()
@@ -910,7 +910,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     DeviceManager::get_manager().register_audio_codec(phandle, audio_codec);
     CS42L83_CODECS.lock().push(codec);
 
-    early_println!(
+    println!(
         "[cs42l83] registered {} at phandle={:#x}, bus-phandle={:#x}, addr={:#x}, revision={:#x}, reset-gpio={}",
         device.name(),
         phandle,

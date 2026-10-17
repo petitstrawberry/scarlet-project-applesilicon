@@ -171,7 +171,7 @@ impl AppleSpiController {
         self.program_bus_speed(speed_hz)?;
         self.reset_fifos();
         if INIT_LOGS.fetch_add(1, Ordering::Relaxed) < INIT_LOG_LIMIT {
-            scarlet::early_println!(
+            scarlet::println!(
                 "[apple-spi] init bus={} base={:#x} parent_clk={} pin={:#x} cfg={:#x} shiftcfg={:#x} pincfg={:#x} clkdiv={:#x} fifostat={:#x}",
                 self.bus_number,
                 self.base,
@@ -390,7 +390,7 @@ impl AppleSpiController {
                 let if_fifo = self.read_reg(REG_IF_FIFO);
                 let shiftcfg = self.read_reg(REG_SHIFTCFG);
                 if TIMEOUT_LOGS.fetch_add(1, Ordering::Relaxed) < TIMEOUT_LOG_LIMIT {
-                    scarlet::early_println!(
+                    scarlet::println!(
                         "[apple-spi] timeout bus={} tx={}/{} rx={}/{} status={:#x} txdone={} rxdone={} fifostat={:#x} txlvl={} rxlvl={} if_xfer={:#x} if_fifo={:#x} shiftcfg={:#x}",
                         self.bus_number,
                         tx_written,
@@ -426,7 +426,7 @@ impl AppleSpiController {
         }
 
         if XFER_LOGS.fetch_add(1, Ordering::Relaxed) < XFER_LOG_LIMIT {
-            scarlet::early_println!(
+            scarlet::println!(
                 "[apple-spi] xfer bus={} tx={} rx={} speed={} clkdiv={:#x} pin={:#x} status={:#x} fifostat={:#x} if_xfer={:#x} if_fifo={:#x} shiftcfg={:#x} rx0={:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",
                 self.bus_number,
                 tx_len,
@@ -546,7 +546,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .end
         .checked_sub(resource.start)
         .and_then(|v| v.checked_add(1))
-        .ok_or("apple-spi: invalid memory resource")?;
+        .ok_or("apple-spi: invalid memory resource")? as usize;
 
     let base = vm::ioremap(paddr, size).map_err(|_| "apple-spi: ioremap failed")?;
 
@@ -557,17 +557,17 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             Some(handle)
         }
         Err(e) if is_probe_defer(e) || e == "clk: provider not found" => {
-            scarlet::early_println!("[apple-spi] bus clock provider not ready, deferring");
+            scarlet::println!("[apple-spi] bus clock provider not ready, deferring");
             return probe_defer();
         }
         Err(
             e @ ("clk: clock-names missing" | "clk: clocks missing" | "clk: clock name not found"),
         ) => {
-            scarlet::early_println!("[apple-spi] warning: bus clock unavailable: {}", e);
+            scarlet::println!("[apple-spi] warning: bus clock unavailable: {}", e);
             None
         }
         Err(e) => {
-            scarlet::early_println!("[apple-spi] bus clock lookup failed: {}", e);
+            scarlet::println!("[apple-spi] bus clock lookup failed: {}", e);
             return Err(e);
         }
     };
@@ -590,7 +590,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .property("pinctrl-0")
         .and_then(|p| p.as_usize())
         .unwrap_or(0);
-    scarlet::early_println!(
+    scarlet::println!(
         "[apple-spi] probed name={} paddr={:#x} base={:#x} phandle={:#x} pinctrl0={:#x} bus={} parent_clk={} speed={}",
         device.name(),
         paddr,

@@ -77,29 +77,29 @@ pub(super) fn read_local(vhe: bool) -> LocalState {
 }
 
 pub(super) fn read_local_traced(cpu_id: u32, vhe: bool) -> LocalState {
-    scarlet::early_println!(
+    scarlet::println!(
         "[AIC] CPU {}: reading {} host timer state",
         cpu_id,
         if vhe { "physical" } else { "virtual" }
     );
     let (cntp_ctl, cntv_ctl) = read_timer_state(vhe);
-    scarlet::early_println!(
+    scarlet::println!(
         "[AIC] CPU {}: {} host timer state read",
         cpu_id,
         if vhe { "physical" } else { "virtual" }
     );
 
-    scarlet::early_println!("[AIC] CPU {}: reading fast IPI state", cpu_id);
+    scarlet::println!("[AIC] CPU {}: reading fast IPI state", cpu_id);
     let fast_ipi_status = read_fast_ipi_status();
-    scarlet::early_println!("[AIC] CPU {}: fast IPI state read", cpu_id);
+    scarlet::println!("[AIC] CPU {}: fast IPI state read", cpu_id);
 
-    scarlet::early_println!("[AIC] CPU {}: reading PMU FIQ state", cpu_id);
+    scarlet::println!("[AIC] CPU {}: reading PMU FIQ state", cpu_id);
     let (pmcr0, upmcr0, upmsr) = read_pmu_state();
-    scarlet::early_println!("[AIC] CPU {}: PMU FIQ state read", cpu_id);
+    scarlet::println!("[AIC] CPU {}: PMU FIQ state read", cpu_id);
 
-    scarlet::early_println!("[AIC] CPU {}: reading exception state", cpu_id);
+    scarlet::println!("[AIC] CPU {}: reading exception state", cpu_id);
     let (isr, daif, elr, spsr) = read_exception_state();
-    scarlet::early_println!("[AIC] CPU {}: exception state read", cpu_id);
+    scarlet::println!("[AIC] CPU {}: exception state read", cpu_id);
 
     LocalState {
         cntp_ctl,

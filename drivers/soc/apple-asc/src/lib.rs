@@ -39,7 +39,7 @@ use scarlet::vm;
 
 const ASC_CPU_CONTROL: usize = 0x0044;
 const ASC_CPU_CONTROL_START: u32 = 0x10;
-const ASC_MAILBOX_OFFSET: usize = 0x8000;
+const ASC_MAILBOX_OFFSET: u64 = 0x8000;
 const ASC_CPU_MMIO_SIZE: usize = 0x1000;
 
 const ASC_MBOX_A2I_CONTROL: usize = 0x0110;
@@ -545,7 +545,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .end
         .checked_sub(resource.start)
         .and_then(|value| value.checked_add(1))
-        .ok_or("apple-asc: invalid memory resource")?;
+        .ok_or("apple-asc: invalid memory resource")? as usize;
 
     let base = vm::ioremap(paddr, size).map_err(|_| "apple-asc: ioremap failed")?;
     let cpu_paddr = paddr

@@ -20,7 +20,7 @@ use scarlet::device::manager::{DeviceManager, DriverPriority};
 use scarlet::device::nvmem::{NvmemError, NvmemProvider};
 use scarlet::device::platform::resource::PlatformDeviceResourceType;
 use scarlet::device::platform::{PlatformDeviceDriver, PlatformDeviceInfo};
-use scarlet::early_println;
+use scarlet::println;
 use scarlet::vm;
 
 /// Bitfield description within an Apple eFuse word.
@@ -164,12 +164,12 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .end
         .checked_sub(resource.start)
         .and_then(|v| v.checked_add(1))
-        .ok_or("apple-efuse: invalid memory resource")?;
+        .ok_or("apple-efuse: invalid memory resource")? as usize;
 
     let base = vm::ioremap(paddr, size).map_err(|_| "apple-efuse: ioremap failed")?;
     let phandle = device_phandle(device)?;
 
-    early_println!("[apple-efuse] probed at {:#x} ({} bytes)", paddr, size);
+    println!("[apple-efuse] probed at {:#x} ({} bytes)", paddr, size);
 
     let provider = Arc::new(AppleEfuse::new(base, size));
     EFUSE_REGISTRY.lock().push(provider.clone());

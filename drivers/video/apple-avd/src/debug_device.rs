@@ -6,7 +6,7 @@ use scarlet::{
     device::{
         Device, DeviceType,
         char::CharDevice,
-        iommu::IommuMapFlags,
+        iommu::{IommuMapFlags, PhysAddr},
         manager::DeviceManager,
         video::{
             SCARLET_VIDEO_FORMAT_H264, SCARLET_VIDEO_FRAME_HEADER_LEN,
@@ -98,7 +98,7 @@ fn sample_h264_stateless_params() -> ScarletVideoH264StatelessParams {
 
 pub(crate) fn register_avd_debug_device(avd_id: u32, backend: Arc<dyn VideoDecodeBackend>) {
     let Some(avd) = get_apple_avd(avd_id) else {
-        scarlet::early_println!(
+        scarlet::println!(
             "[apple-avd] debug device skipped because avd{} is not registered",
             avd_id
         );
@@ -106,7 +106,7 @@ pub(crate) fn register_avd_debug_device(avd_id: u32, backend: Arc<dyn VideoDecod
     };
     let device = Arc::new(AppleAvdDebugDevice::new(avd_id, avd, backend));
     DeviceManager::get_manager().register_device_with_name(format!("avd{}", avd_id), device);
-    scarlet::early_println!("[apple-avd] registered /dev/avd{} debug device", avd_id);
+    scarlet::println!("[apple-avd] registered /dev/avd{} debug device", avd_id);
 }
 
 struct AppleAvdDebugDevice {
@@ -114,7 +114,7 @@ struct AppleAvdDebugDevice {
     avd: Arc<IrqSpinLock<crate::AppleAvd>>,
     backend: Arc<dyn VideoDecodeBackend>,
     last_report: IrqSpinLock<String>,
-    decode_buffer: IrqSpinLock<Option<ContiguousPages>>,
+    decode_buffer: IrqSpinLock<Option<Arc<ContiguousPages>>>,
     decode_stream: IrqSpinLock<Option<u32>>,
     decode_pending: IrqSpinLock<bool>,
 }
@@ -239,7 +239,7 @@ impl AppleAvdDebugDevice {
             return String::from("dart-test allocation failed\n");
         };
         let mapping = match avd.dma_context().map_phys_owned(
-            pages.as_paddr(),
+            PhysAddr::new(pages.as_paddr()),
             granule,
             IommuMapFlags::READ | IommuMapFlags::WRITE | IommuMapFlags::COHERENT,
         ) {
@@ -291,7 +291,7 @@ impl AppleAvdDebugDevice {
             arch::clean_dcache_to_poc_range(pages.as_vaddr(), SAMPLE_H264_AU.len());
         }
 
-        let (input_paddr, input_vaddr, output_paddr, output_vaddr) = {
+        let (input_paddr, input_vaddr, output_paddr, output_vaddr, buffer_lease) = {
             let buffer_guard = self.decode_buffer.lock();
             let pages = buffer_guard
                 .as_ref()
@@ -299,11 +299,14 @@ impl AppleAvdDebugDevice {
             (
                 pages.as_paddr(),
                 pages.as_vaddr(),
-                pages.as_paddr() + AVD_MAPPED_INPUT_BYTES,
+                pages.as_paddr() + AVD_MAPPED_INPUT_BYTES as u64,
                 pages.as_vaddr() + AVD_MAPPED_INPUT_BYTES,
+                Arc::clone(pages),
             )
         };
         let request = VideoBackendDecodeRequest {
+            buffer_lease: Some(Arc::clone(&buffer_lease)),
+            shared_output: false,
             stream_id,
             coded_format: SCARLET_VIDEO_FORMAT_H264,
             input_paddr,
@@ -379,7 +382,8 @@ impl AppleAvdDebugDevice {
     fn ensure_decode_buffer(&self) -> Result<(), &'static str> {
         let mut guard = self.decode_buffer.lock();
         if guard.is_none() {
-            *guard = ContiguousPages::new_aligned(DEBUG_BUFFER_PAGES, AVD_DMA_GRANULE);
+            *guard =
+                ContiguousPages::new_aligned(DEBUG_BUFFER_PAGES, AVD_DMA_GRANULE).map(Arc::new);
         }
         if guard.is_some() {
             Ok(())

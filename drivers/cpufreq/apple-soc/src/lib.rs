@@ -266,14 +266,14 @@ fn ensure_mapped(domain: &mut AppleCpuFreqDomain) -> Option<usize> {
     }
 
     let size = domain.size.max(MIN_MMIO_SIZE);
-    match scarlet::vm::ioremap(domain.paddr, size) {
+    match scarlet::vm::ioremap(domain.paddr as u64, size) {
         Ok(vaddr) => {
             domain.vaddr = vaddr;
             Some(vaddr)
         }
         Err(err) => {
             domain.map_failed = true;
-            scarlet::early_println!(
+            scarlet::println!(
                 "[apple-cpufreq] failed to map domain phandle={:#x} paddr={:#x}: {}",
                 domain.phandle,
                 domain.paddr,
@@ -394,7 +394,7 @@ fn scan_fdt(domains: &mut [AppleCpuFreqDomain; MAX_CPUFREQ_DOMAINS]) {
         };
 
         if next >= domains.len() {
-            scarlet::early_println!("[apple-cpufreq] too many cluster-cpufreq domains");
+            scarlet::println!("[apple-cpufreq] too many cluster-cpufreq domains");
             break;
         }
 
@@ -415,7 +415,7 @@ fn scan_fdt(domains: &mut [AppleCpuFreqDomain; MAX_CPUFREQ_DOMAINS]) {
         load_domain_opps(fdt, phandle, &mut domain);
         register_domain_policy(&domain);
 
-        scarlet::early_println!(
+        scarlet::println!(
             "[apple-cpufreq] domain phandle={:#x} paddr={:#x} size={:#x} opps={}",
             domain.phandle,
             domain.paddr,
@@ -471,7 +471,7 @@ fn register_domain_policy(domain: &AppleCpuFreqDomain) {
         governor: CpuFrequencyGovernor::Schedutil,
         transition_latency_ns: APPLE_DVFS_TRANSITION_TIMEOUT_US * 1000,
     }) {
-        scarlet::early_println!(
+        scarlet::println!(
             "[apple-cpufreq] failed to register policy phandle={:#x}: {}",
             domain.phandle,
             err
@@ -551,7 +551,7 @@ fn register_apple_soc_cpufreq_backend() {
         snapshot: cpu_frequency_info,
         set_pstate: Some(set_domain_pstate),
     }) {
-        scarlet::early_println!("[apple-cpufreq] failed to register backend: {}", err);
+        scarlet::println!("[apple-cpufreq] failed to register backend: {}", err);
     }
     ensure_fdt_scanned();
 }

@@ -26,7 +26,7 @@ use scarlet::{
             PlatformDeviceDriver, PlatformDeviceInfo, resource::PlatformDeviceResourceType,
         },
     },
-    early_println,
+    println,
 };
 
 const NCO_CHANNEL_STRIDE: usize = 0x4000;
@@ -334,7 +334,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .ok_or("apple-nco: no memory resource found")?;
 
     let paddr = mem_resource.start;
-    let size = mem_resource.end - mem_resource.start + 1;
+    let size = (mem_resource.end - mem_resource.start + 1) as usize;
     let base = scarlet::vm::ioremap(paddr, size).map_err(|_| "apple-nco: ioremap failed")?;
     let phandle = read_phandle(device)?;
     let clock_cells = device
@@ -350,7 +350,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let provider = Arc::new(AppleNcoProvider::new(base, size, count, parent));
     DeviceManager::get_manager().register_clk_provider(phandle, provider);
 
-    early_println!(
+    println!(
         "[apple-nco] registered {} at paddr={:#x}, base={:#x}, clocks={}",
         device.name(),
         paddr,

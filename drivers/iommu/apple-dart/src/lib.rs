@@ -29,7 +29,7 @@ use scarlet::{
             PlatformDeviceDriver, PlatformDeviceInfo, resource::PlatformDeviceResourceType,
         },
     },
-    early_println,
+    println,
     environment::PAGE_SIZE,
     mem::page::ContiguousPages,
     time,
@@ -283,7 +283,7 @@ impl IommuController for DartInstance {
         }
 
         if spec.cells.len() > 1 {
-            early_println!(
+            println!(
                 "[apple-dart] iommus spec for phandle {:#x} has {} cells; using first SID cell",
                 spec.controller_phandle,
                 spec.cells.len()
@@ -361,7 +361,7 @@ impl IommuDomain for DartBypassDomain {
     }
 
     fn iova_to_phys(&self, iova: Iova) -> Option<PhysAddr> {
-        Some(iova as PhysAddr)
+        Some(PhysAddr::new(iova.as_u64()))
     }
 
     fn page_size(&self) -> usize {
@@ -507,8 +507,8 @@ impl IommuDomain for DartDomain {
         self.page_table
             .lock()
             .map_contiguous(
-                (iova as usize) & DART_IAS_MASK,
-                paddr,
+                (iova.as_u64() as usize) & DART_IAS_MASK,
+                paddr.as_u64() as usize,
                 len,
                 dart_pte_flags(flags),
             )
@@ -520,7 +520,7 @@ impl IommuDomain for DartDomain {
         let page_size = self.page_size();
         let pages = len.div_ceil(page_size);
         let mut page_table = self.page_table.lock();
-        let iova = (iova as usize) & DART_IAS_MASK;
+        let iova = (iova.as_u64() as usize) & DART_IAS_MASK;
 
         for page in 0..pages {
             page_table
@@ -612,7 +612,7 @@ impl DartPageTable {
         let table_levels = core::cmp::max(2, iova_index_bits.div_ceil(bits_per_level));
         let root = Self::allocate_table(table_size)?;
         let root_vaddr = root.as_vaddr();
-        let root_paddr = root.as_paddr();
+        let root_paddr = root.as_paddr() as usize;
         core::mem::forget(root);
 
         Ok(Self {
@@ -660,7 +660,7 @@ impl DartPageTable {
         let iova_index_bits = DART_IAS_BITS - page_shift;
         let table_levels = core::cmp::max(2, iova_index_bits.div_ceil(bits_per_level));
 
-        let root_vaddr = scarlet::vm::memremap_normal(root_paddr, table_size)?;
+        let root_vaddr = scarlet::vm::memremap_normal(root_paddr as u64, table_size)?;
         let mut table = Self {
             root_vaddr,
             root_paddr,
@@ -709,7 +709,7 @@ impl DartPageTable {
 
         self.tables
             .iter()
-            .find(|table| table.as_paddr() == paddr)
+            .find(|table| table.as_paddr() == paddr as u64)
             .map(ContiguousPages::as_vaddr)
             .or_else(|| {
                 self.firmware_tables
@@ -724,7 +724,7 @@ impl DartPageTable {
             return Ok((vaddr, false));
         }
 
-        let vaddr = scarlet::vm::memremap_normal(paddr, self.table_size)?;
+        let vaddr = scarlet::vm::memremap_normal(paddr as u64, self.table_size)?;
         self.firmware_tables
             .push(FirmwareTableMapping { paddr, vaddr });
         Ok((vaddr, true))
@@ -782,7 +782,7 @@ impl DartPageTable {
                 let table = Self::allocate_table(self.table_size)?;
                 let next_vaddr = table.as_vaddr();
                 let next_paddr = table.as_paddr();
-                let table_pte = Self::paddr_to_pte(next_paddr) | DART_PTE_VALID;
+                let table_pte = Self::paddr_to_pte(next_paddr as usize) | DART_PTE_VALID;
                 self.tables.push(table);
                 Self::write_pte(table_vaddr, index, table_pte);
                 table_vaddr = next_vaddr;
@@ -1036,9 +1036,9 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .ok_or("apple-dart: no memory resource found")?;
 
     let paddr = mem_resource.start;
-    let size = mem_resource.end - mem_resource.start + 1;
+    let size = (mem_resource.end - mem_resource.start + 1) as usize;
 
-    early_println!(
+    println!(
         "[apple-dart] probing {} at paddr={:#x}, size={:#x}",
         device.name(),
         paddr,
@@ -1048,7 +1048,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     let base_addr = scarlet::vm::ioremap(paddr, size).map_err(|_| "dart: ioremap failed")?;
     let dart = DartInstance::new(base_addr);
 
-    early_println!(
+    println!(
         "[apple-dart] page_shift={}, bypass={}",
         dart.params.page_shift,
         dart.params.supports_bypass
@@ -1083,7 +1083,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     if let Some(controller) = get_dart(id) {
         DeviceManager::get_manager().register_iommu_controller(phandle, controller);
     }
-    early_println!("[apple-dart] initialized (id={})", id);
+    println!("[apple-dart] initialized (id={})", id);
     Ok(())
 }
 

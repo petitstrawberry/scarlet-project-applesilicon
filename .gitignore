@@ -48,6 +48,7 @@ wheels/
 
 # Scarlet build artifacts
 .scarlet/
+.scarlet-operation.lock
 *.img
 *.cpio
 *.ext2

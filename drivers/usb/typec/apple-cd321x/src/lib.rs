@@ -14,7 +14,7 @@ use scarlet::{
         platform::{PlatformDeviceDriver, PlatformDeviceInfo},
         usb::{TypecOrientation, TypecPort, TypecPortStatus, UsbDataRole},
     },
-    early_println,
+    println,
     sync::IrqSpinLock,
     time::udelay,
 };
@@ -312,7 +312,7 @@ fn resolve_i2c_bus(device: &PlatformDeviceInfo) -> Result<(u32, Arc<dyn I2cBus>)
     match DeviceManager::get_manager().get_i2c_bus(bus_phandle) {
         Some(bus) => Ok((bus_phandle, bus)),
         None => {
-            early_println!(
+            println!(
                 "[apple-cd321x] I2C bus phandle {:#x} is not ready, deferring",
                 bus_phandle
             );
@@ -329,13 +329,13 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .switch_to_s0()
         .map_err(|_| "apple-cd321x: failed to switch to S0")?;
     if power_state_changed {
-        early_println!(
+        println!(
             "[apple-cd321x] {} switched system power state to S0",
             device.name()
         );
     }
     let snapshot = controller.snapshot().map_err(|_| {
-        early_println!(
+        println!(
             "[apple-cd321x] failed to read status for {} bus-phandle={:#x} addr={:#x}",
             device.name(),
             bus_phandle,
@@ -344,7 +344,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         "apple-cd321x: failed to read status"
     })?;
 
-    early_println!(
+    println!(
         "[apple-cd321x] registered {} bus-phandle={:#x} addr={:#x} vid=0x{:08x} mode={}{}{}{} status=0x{:08x} power=0x{:08x} data=0x{:08x}",
         device.name(),
         controller.bus_phandle,
@@ -360,7 +360,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     );
     if let Some(displayport) = snapshot.displayport_status {
         let port_status = AppleCd321x::status_from_snapshot(snapshot);
-        early_println!(
+        println!(
             "[apple-cd321x] DisplayPort assignment={:?} hpd-level={} hpd-irq={} sid-mode={:#x} status-tx={:#010x} status-rx={:#010x} configure={:#010x} mode-data={:#010x}",
             displayport_pin_assignment(&port_status),
             displayport_hpd_level(&port_status),
@@ -377,7 +377,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     for endpoint in manager.endpoint_phandles_for_platform_device(device) {
         let port: Arc<dyn TypecPort> = controller.clone();
         manager.register_typec_port_endpoint(endpoint, port);
-        early_println!(
+        println!(
             "[apple-cd321x] endpoint {:#x} mapped to {} addr={:#x}",
             endpoint,
             device.name(),

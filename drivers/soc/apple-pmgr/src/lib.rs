@@ -29,7 +29,7 @@ use scarlet::{
             PlatformDeviceDriver, PlatformDeviceInfo, resource::PlatformDeviceResourceType,
         },
     },
-    early_println, time,
+    println, time,
 };
 
 // =============================================================================
@@ -169,7 +169,7 @@ impl PmgrInstance {
             }
             timeout -= 1;
             if timeout == 0 {
-                early_println!(
+                println!(
                     "[pmgr] timeout enabling power domain '{}' (reg={:#x})",
                     domain.label,
                     reg
@@ -207,7 +207,7 @@ impl PmgrInstance {
             }
             timeout -= 1;
             if timeout == 0 {
-                early_println!(
+                println!(
                     "[pmgr] timeout disabling power domain '{}' (reg={:#x})",
                     domain.label,
                     reg
@@ -566,9 +566,9 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .ok_or("apple-pmgr: no memory resource found")?;
 
     let paddr = mem_resource.start;
-    let size = mem_resource.end - mem_resource.start + 1;
+    let size = (mem_resource.end - mem_resource.start + 1) as usize;
 
-    early_println!(
+    println!(
         "[apple-pmgr] probing {} at paddr={:#x}, size={:#x}",
         device.name(),
         paddr,
@@ -585,7 +585,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
 
     let registry = registry_guard.as_mut().unwrap();
 
-    let instance = Arc::new(PmgrInstance::new(paddr, base_addr, size));
+    let instance = Arc::new(PmgrInstance::new(paddr as usize, base_addr, size));
 
     let phandle = device
         .property("phandle")
@@ -601,7 +601,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
 
     registry.instances.insert(phandle, instance);
 
-    early_println!(
+    println!(
         "[apple-pmgr] registered PMGR instance at {:#x} (phandle={})",
         base_addr,
         phandle
@@ -687,7 +687,7 @@ fn pwrstate_probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         Vec::new()
     };
 
-    early_println!(
+    println!(
         "[apple-pmgr] registering domain '{}' at offset={:#x}, index={}, always_on={}, externally_clocked={}",
         label,
         offset,
@@ -706,7 +706,7 @@ fn pwrstate_probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         .ok_or("apple-pmgr-pwrstate: no parent phandle")?;
 
     let mut domain = ApplePmDomain::new(
-        offset,
+        offset as usize,
         parent_phandle,
         index,
         label,

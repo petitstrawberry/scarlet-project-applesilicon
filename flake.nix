@@ -10,10 +10,13 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix";
+    # Track the revisions Scarlet itself is pinned to, so the toolchain, the
+    # SDK and the SDK's native runtime stay mutually consistent.
+    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/3c23906c35053e28d56f3aa9b1d29142535ffab7";
     scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk";
-      flake = false;
+      url = "github:petitstrawberry/scarlet-sdk/a071222231e8bbd96c1d54f38d99d1b27ec90805";
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
     macvdmtool-src = {
       url = "github:AsahiLinux/macvdmtool/b22ae51eb43a0e1daa21d41616ac899f28e7bf8a";
@@ -56,6 +59,15 @@
             buildAndTestSubdir = "cargo-scarlet";
             cargoLock.lockFile = "${scarlet-sdk}/Cargo.lock";
             nativeBuildInputs = [ pkgs.curl pkgs.makeWrapper ];
+            # The crate's tests create throwaway git repositories and stage
+            # filesystem images, so the check phase needs these on PATH.
+            nativeCheckInputs = [
+              pkgs.git
+              pkgs.curl
+              pkgs.coreutils
+              pkgs.e2fsprogs
+              pkgs.mtools
+            ];
             # The image/check commands refresh git dependencies with Cargo.
             # Keep this boolean valid even when an impure shell inherited it
             # as an empty environment variable.
@@ -137,9 +149,12 @@
             shellHook = ''
               export PATH="${rustToolchain}/bin:$PATH"
               export SCARLET_RUST_ACTIVE_BIN="${rustToolchain}/bin"
-              export CC_aarch64_unknown_scarlet=aarch64-unknown-linux-gnu-gcc
-              export AR_aarch64_unknown_scarlet=aarch64-unknown-linux-gnu-ar
-              export RANLIB_aarch64_unknown_scarlet=aarch64-unknown-linux-gnu-ranlib
+              # Default cross C builds to plain Clang, without the native Nix
+              # wrapper's host libc headers and hardening flags. cc-rs prefers
+              # CC_<target> over TARGET_CC, so an application can still pick
+              # its own compiler in .cargo/config.toml.
+              export TARGET_CC="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
+              export SCARLET_PROBE_CC="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
             '';
           };
         }

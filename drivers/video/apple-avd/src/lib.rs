@@ -41,7 +41,10 @@ use scarlet::{
     arch::{self, mmio},
     device::{
         DeviceInfo,
-        iommu::{DmaContext, DmaMapping, IommuDomainConfig, IommuDomainType, IommuMapFlags},
+        iommu::{
+            DmaContext, DmaMapping, IommuDomainConfig, IommuDomainType, IommuMapFlags, Iova,
+            PhysAddr,
+        },
         manager::{DeviceManager, DriverPriority, is_probe_defer, probe_defer},
         platform::{
             PlatformDeviceDriver, PlatformDeviceInfo,
@@ -873,7 +876,7 @@ struct AvdFirmwareImage {
 pub struct AppleAvd {
     name: &'static str,
     soc: AppleAvdSoc,
-    paddr: usize,
+    paddr: u64,
     size: usize,
     irq: Option<u32>,
     registers: AvdRegisters,
@@ -889,7 +892,7 @@ impl AppleAvd {
     fn new(
         name: &'static str,
         soc: AppleAvdSoc,
-        paddr: usize,
+        paddr: u64,
         size: usize,
         irq: Option<u32>,
         registers: AvdRegisters,
@@ -927,7 +930,7 @@ impl AppleAvd {
     /// # Returns
     ///
     /// Physical address of the AVD register aperture.
-    pub fn paddr(&self) -> usize {
+    pub fn paddr(&self) -> u64 {
         self.paddr
     }
 
@@ -1370,7 +1373,7 @@ impl AvdSessionWorkspace {
         arch::clean_invalidate_dcache_to_poc_range(pages.as_vaddr(), byte_len);
         let mapping = dma
             .map_phys_owned(
-                pages.as_paddr(),
+                PhysAddr::new(pages.as_paddr()),
                 byte_len,
                 IommuMapFlags::READ | IommuMapFlags::WRITE | IommuMapFlags::COHERENT,
             )
@@ -1437,7 +1440,7 @@ impl AvdSessionWorkspace {
         let mapping = avd
             .dma_context()
             .map_phys_owned(
-                pages.as_paddr(),
+                PhysAddr::new(pages.as_paddr()),
                 byte_len,
                 IommuMapFlags::READ | IommuMapFlags::WRITE | IommuMapFlags::COHERENT,
             )
@@ -1561,7 +1564,7 @@ impl AvdSessionWorkspace {
             return Err("apple-avd: invalid reference slot");
         }
         let rvra_len = align_up(layout.rvra_len(), AVD_DMA_GRANULE);
-        let base = self.mapping.dma_addr();
+        let base = self.mapping.dma_addr().as_u64();
         let reference_offset = AVD_WORKSPACE_REFERENCE_OFFSET
             + slot
                 .checked_mul(self.reference_slot_span)
@@ -1585,7 +1588,7 @@ impl AvdSessionWorkspace {
         if slot >= self.slot_count {
             return Err("apple-avd: invalid VP9 reference slot");
         }
-        let base = self.mapping.dma_addr();
+        let base = self.mapping.dma_addr().as_u64();
         let rvra_len = align_up(layout.rvra_len(), AVD_DMA_GRANULE);
         let current_rvra = self.vp9_rvra_addrs_for_slot(slot, layout)?;
         let mut reference_rvra = [[0u64; 4]; 3];
@@ -1624,7 +1627,7 @@ impl AvdSessionWorkspace {
         if slot >= self.slot_count {
             return Err("apple-avd: invalid VP9 RVRA slot");
         }
-        let base = self.mapping.dma_addr();
+        let base = self.mapping.dma_addr().as_u64();
         let reference_offset = AVD_WORKSPACE_REFERENCE_OFFSET
             + slot
                 .checked_mul(self.reference_slot_span)
@@ -1872,7 +1875,7 @@ impl AvdBackendSession {
 
     fn mapped_input_dma(
         &self,
-        paddr: usize,
+        paddr: u64,
         vaddr: usize,
         len: usize,
     ) -> Result<u64, &'static str> {
@@ -1881,13 +1884,13 @@ impl AvdBackendSession {
             .as_ref()
             .filter(|pool| pool.matches(paddr, vaddr, len))
             .ok_or("apple-avd: input DMA resources were not prepared")?;
-        Ok(pool.mapping.dma_addr())
+        Ok(pool.mapping.dma_addr().as_u64())
     }
 
     fn ensure_mapped_input(
         &mut self,
         avd: &AppleAvd,
-        paddr: usize,
+        paddr: u64,
         vaddr: usize,
         len: usize,
     ) -> Result<u64, &'static str> {
@@ -1908,7 +1911,8 @@ impl AvdBackendSession {
             .as_ref()
             .ok_or("apple-avd: mapped input pool unavailable")?
             .mapping
-            .dma_addr())
+            .dma_addr()
+            .as_u64())
     }
 
     fn prune_reference_frames_for_dpb(
@@ -2008,7 +2012,7 @@ impl AvdBackendSession {
             slot,
             slot_count: plan.slot_count,
             dpb_capacity: plan.dpb_capacity,
-            dma_addr: output_pool.mapping.dma_addr() + payload_offset_in_output as u64,
+            dma_addr: output_pool.mapping.dma_addr().as_u64() + payload_offset_in_output as u64,
             vaddr: output_pool.vaddr + payload_offset_in_output,
             header_vaddr: output_pool.vaddr + header_offset_in_output,
             payload_offset: request.output_offset as usize + payload_offset_in_output,
@@ -2098,7 +2102,7 @@ impl AvdBackendSession {
             let mapping = avd
                 .dma_context()
                 .map_phys_owned(
-                    request.output_paddr,
+                    PhysAddr::new(request.output_paddr),
                     output_map_len,
                     IommuMapFlags::READ | IommuMapFlags::WRITE | IommuMapFlags::COHERENT,
                 )
@@ -2184,7 +2188,7 @@ impl AvdBackendSession {
             slot,
             slot_count,
             dpb_capacity,
-            dma_addr: output_pool.mapping.dma_addr() + payload_offset_in_output as u64,
+            dma_addr: output_pool.mapping.dma_addr().as_u64() + payload_offset_in_output as u64,
             vaddr: output_pool.vaddr + payload_offset_in_output,
             header_vaddr: output_pool.vaddr + header_offset_in_output,
             payload_offset: request.output_offset as usize + payload_offset_in_output,
@@ -2323,16 +2327,20 @@ struct AvdReferenceFrame {
 }
 
 struct AvdMappedInputPool {
-    paddr: usize,
+    paddr: u64,
     vaddr: usize,
     len: usize,
     mapping: DmaMapping,
 }
 
 impl AvdMappedInputPool {
-    fn new(dma: &DmaContext, paddr: usize, vaddr: usize, len: usize) -> Result<Self, &'static str> {
+    fn new(dma: &DmaContext, paddr: u64, vaddr: usize, len: usize) -> Result<Self, &'static str> {
         let mapping = dma
-            .map_phys_owned(paddr, len, IommuMapFlags::READ | IommuMapFlags::COHERENT)
+            .map_phys_owned(
+                PhysAddr::new(paddr),
+                len,
+                IommuMapFlags::READ | IommuMapFlags::COHERENT,
+            )
             .map_err(|_| "apple-avd: input DMA map failed")?;
         Ok(Self {
             paddr,
@@ -2342,23 +2350,23 @@ impl AvdMappedInputPool {
         })
     }
 
-    fn matches(&self, paddr: usize, vaddr: usize, len: usize) -> bool {
+    fn matches(&self, paddr: u64, vaddr: usize, len: usize) -> bool {
         self.paddr == paddr && self.vaddr == vaddr && self.len == len
     }
 }
 
 struct AvdMappedOutputPool {
-    paddr: usize,
+    paddr: u64,
     vaddr: usize,
     len: usize,
     mapping: DmaMapping,
 }
 
 impl AvdMappedOutputPool {
-    fn new(dma: &DmaContext, paddr: usize, vaddr: usize, len: usize) -> Result<Self, &'static str> {
+    fn new(dma: &DmaContext, paddr: u64, vaddr: usize, len: usize) -> Result<Self, &'static str> {
         let mapping = dma
             .map_phys_owned(
-                paddr,
+                PhysAddr::new(paddr),
                 len,
                 IommuMapFlags::READ | IommuMapFlags::WRITE | IommuMapFlags::COHERENT,
             )
@@ -2371,7 +2379,7 @@ impl AvdMappedOutputPool {
         })
     }
 
-    fn matches(&self, paddr: usize, vaddr: usize, len: usize) -> bool {
+    fn matches(&self, paddr: u64, vaddr: usize, len: usize) -> bool {
         self.paddr == paddr && self.vaddr == vaddr && self.len == len
     }
 }
@@ -2488,9 +2496,15 @@ impl From<vp9::AvdVp9FrameLayout> for AvdDecodedLayout {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct AvdPendingDecode {
     kind: AvdPendingDecodeKind,
+    /// Lease for the caller-owned buffers backing this decode.
+    ///
+    /// The AVD firmware keeps reading the coded input and writing the mapped
+    /// output after a submit call returns, so the pending decode retains the
+    /// caller's lease until the decode is retired or the session is torn down.
+    buffer_lease: Option<Arc<ContiguousPages>>,
     stream_id: u32,
     frame_number: u32,
     timestamp: u64,
@@ -2565,7 +2579,7 @@ struct AvdCompletedQueue {
 impl AvdCompletedQueue {
     fn new() -> Self {
         Self {
-            frames: [None; AVD_COMPLETED_FRAME_QUEUE_LEN],
+            frames: [const { None }; AVD_COMPLETED_FRAME_QUEUE_LEN],
             head: 0,
             len: 0,
         }
@@ -2664,6 +2678,13 @@ struct AvdBackendState {
     irq_completion: Option<AvdCompletionInfo>,
     completed: AvdCompletedQueue,
     recovery_reason: Option<u64>,
+    /// Leases of decodes that faulted before the engines were reset.
+    ///
+    /// A fault clears [`Self::pending`] while the AVD engines may still be
+    /// draining their in-flight accesses, so the caller's lease is parked here
+    /// and released only once a successful firmware reset proves the engines
+    /// have stopped.
+    faulted_leases: Vec<Arc<ContiguousPages>>,
 }
 
 impl AvdBackendState {
@@ -2674,6 +2695,7 @@ impl AvdBackendState {
             irq_completion: None,
             completed: AvdCompletedQueue::new(),
             recovery_reason: None,
+            faulted_leases: Vec::new(),
         }
     }
 
@@ -2716,7 +2738,11 @@ impl AvdBackendState {
     }
 
     fn defer_recovery(&mut self, reason: u64) {
-        self.pending = None;
+        if let Some(pending) = self.pending.take() {
+            if let Some(lease) = pending.buffer_lease {
+                self.faulted_leases.push(lease);
+            }
+        }
         self.irq_completion = None;
         self.recovery_reason = Some(reason);
     }
@@ -2933,7 +2959,11 @@ impl AppleAvdVideoBackend {
         }
         let retired_sessions = {
             let _irq_guard = IrqGuard::new();
-            self.state.lock().quarantine_sessions_after_recovery()
+            let mut state = self.state.lock();
+            // The reset stopped every engine, so leases parked for faulted
+            // decodes are no longer reachable by the firmware.
+            state.faulted_leases.clear();
+            state.quarantine_sessions_after_recovery()
         };
         drop(retired_sessions);
         Ok(())
@@ -3107,6 +3137,9 @@ impl AppleAvdVideoBackend {
         if request.input_len as usize > AVD_MAPPED_INPUT_BYTES {
             return Err("apple-avd: input exceeds mapped input buffer");
         }
+        if request.shared_output {
+            return Err("apple-avd: shared image output is not supported");
+        }
         Ok(())
     }
 
@@ -3125,6 +3158,9 @@ impl AppleAvdVideoBackend {
         }
         if request.input_len as usize > AVD_MAPPED_INPUT_BYTES {
             return Err("apple-avd: VP9 input exceeds mapped input buffer");
+        }
+        if request.shared_output {
+            return Err("apple-avd: shared image output is not supported");
         }
         Ok(())
     }
@@ -3357,6 +3393,7 @@ impl AppleAvdVideoBackend {
         self.arm_watchdog()?;
         state.pending = Some(AvdPendingDecode {
             kind: AvdPendingDecodeKind::H264,
+            buffer_lease: request.buffer_lease.clone(),
             stream_id: request.stream_id,
             frame_number,
             timestamp: request.timestamp,
@@ -3646,6 +3683,7 @@ impl AppleAvdVideoBackend {
             .push(AvdTraceKind::DecodeSubmit, input_dma_addr, inst_len as u64);
         state.pending = Some(AvdPendingDecode {
             kind: AvdPendingDecodeKind::Vp9,
+            buffer_lease: request.buffer_lease.clone(),
             stream_id: request.stream_id,
             frame_number,
             timestamp: request.timestamp,
@@ -4064,6 +4102,7 @@ fn commit_pending_decode(
     }
 
     state.completed.push_back(VideoBackendDecodedFrame {
+        image: None,
         stream_id: pending.stream_id,
         frame: ScarletVideoDequeuedFrame {
             width: pending.display_width,
@@ -4321,17 +4360,18 @@ fn vp9_error_to_str(error: Vp9FrontendError) -> &'static str {
     }
 }
 
-fn first_mem_resource(device: &PlatformDeviceInfo) -> Option<(usize, usize)> {
+fn first_mem_resource(device: &PlatformDeviceInfo) -> Option<(u64, usize)> {
     device
         .get_resources()
         .iter()
         .find(|resource| matches!(resource.res_type, PlatformDeviceResourceType::MEM))
         .map(|resource| {
-            let size = resource
+            let size = (resource
                 .end
                 .checked_sub(resource.start)
                 .and_then(|span| span.checked_add(1))
-                .unwrap_or(0);
+                .unwrap_or(0))
+                as usize;
             (resource.start, size)
         })
 }
@@ -4464,7 +4504,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         device,
         IommuDomainConfig {
             domain_type: IommuDomainType::Dma,
-            iova_base: AVD_DEFAULT_IOVA_BASE,
+            iova_base: Iova::new(AVD_DEFAULT_IOVA_BASE),
             iova_size: AVD_DEFAULT_IOVA_SIZE,
         },
     )?;

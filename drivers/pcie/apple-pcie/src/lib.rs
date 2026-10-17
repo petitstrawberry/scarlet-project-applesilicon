@@ -25,7 +25,7 @@ use scarlet::{
             PlatformDeviceDriver, PlatformDeviceInfo, resource::PlatformDeviceResourceType,
         },
     },
-    early_println,
+    println,
 };
 use scarlet_driver_apple_dart::get_dart_by_phandle;
 use scarlet_driver_apple_msi::{MsiPortConfig, register_apple_msi_controller};
@@ -181,7 +181,7 @@ impl ApplePciePort {
     }
 
     pub fn init(&mut self) -> Result<(), &'static str> {
-        early_println!("[apple-pcie] port {}: initializing...", self.port_idx);
+        println!("[apple-pcie] port {}: initializing...", self.port_idx);
 
         self.write32(PORT_APPCLK, PORT_APPCLK_EN | PORT_APPCLK_CLKGATE_DIS);
         self.setup_refclk()?;
@@ -203,7 +203,7 @@ impl ApplePciePort {
             core::hint::spin_loop();
         }
         if timeout == 0 {
-            early_println!(
+            println!(
                 "[apple-pcie] port {}: timeout waiting for ready",
                 self.port_idx
             );
@@ -226,7 +226,7 @@ impl ApplePciePort {
         self.msi_config = Some(msi);
 
         self.initialized = true;
-        early_println!(
+        println!(
             "[apple-pcie] port {}: initialized successfully",
             self.port_idx
         );
@@ -290,9 +290,9 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
 
     let config_paddr = mem_resources[0].start;
     let _rc_paddr = mem_resources[1].start;
-    let config_size = mem_resources[0].end - mem_resources[0].start + 1;
+    let config_size = (mem_resources[0].end - mem_resources[0].start + 1) as usize;
 
-    early_println!(
+    println!(
         "[apple-pcie] probing {} config={:#x} ({} regions)",
         device.name(),
         config_paddr,
@@ -318,7 +318,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             offset += entry_size;
 
             if let Some(dart) = get_dart_by_phandle(dart_phandle) {
-                early_println!(
+                println!(
                     "[apple-pcie] iommu-map: RID {:#x}-{:#x} -> DART phandle={:#x} SID {:#x}",
                     rid_base,
                     rid_base + rid_length - 1,
@@ -329,7 +329,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
                     dart.enable_bypass(sid as usize);
                 }
             } else {
-                early_println!(
+                println!(
                     "[apple-pcie] iommu-map: DART phandle={:#x} not ready, deferring",
                     dart_phandle
                 );
@@ -363,7 +363,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         if bytes.len() >= 20 {
             msi_base_vector = u32::from_be_bytes(bytes[8..12].try_into().unwrap_or([0; 4]));
             msi_num_vectors = u32::from_be_bytes(bytes[16..20].try_into().unwrap_or([0; 4]));
-            early_println!(
+            println!(
                 "[apple-pcie] msi-ranges: base={:#x} nvecs={}",
                 msi_base_vector,
                 msi_num_vectors
@@ -382,7 +382,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
 
     for (port_idx, port_mem) in port_regions.iter().enumerate() {
         let port_paddr = port_mem.start;
-        let port_size = port_mem.end - port_mem.start + 1;
+        let port_size = (port_mem.end - port_mem.start + 1) as usize;
 
         let port_vaddr =
             scarlet::vm::ioremap(port_paddr, port_size).map_err(|_| "pcie: port ioremap failed")?;
@@ -403,14 +403,14 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         };
 
         if let Err(e) = port.init() {
-            early_println!("[apple-pcie] port {} init failed: {}", port_idx, e);
+            println!("[apple-pcie] port {} init failed: {}", port_idx, e);
             continue;
         }
 
         let id = register_port(port);
         initialized_port_ids.push(id);
 
-        early_println!(
+        println!(
             "[apple-pcie] port {} at {:#x} initialized and registered (id={})",
             port_idx,
             port_paddr,
@@ -422,18 +422,18 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         if let Some(port) = get_port(*port_id) {
             let port = port.lock();
             if port.is_link_up() {
-                early_println!("[apple-pcie] port {}: link is UP", port.port_idx());
+                println!("[apple-pcie] port {}: link is UP", port.port_idx());
                 port.enable_root_port();
             } else {
-                early_println!("[apple-pcie] port {}: no link detected", port.port_idx());
+                println!("[apple-pcie] port {}: no link detected", port.port_idx());
             }
         }
     }
 
     let pci_bus = scarlet::device::pci::PciBus::new(config_paddr, config_size);
     match pci_bus.scan_and_register() {
-        Ok(()) => early_println!("[apple-pcie] PCI devices registered with DeviceManager"),
-        Err(e) => early_println!("[apple-pcie] PCI scan failed: {}", e),
+        Ok(()) => println!("[apple-pcie] PCI devices registered with DeviceManager"),
+        Err(e) => println!("[apple-pcie] PCI scan failed: {}", e),
     }
 
     Ok(())

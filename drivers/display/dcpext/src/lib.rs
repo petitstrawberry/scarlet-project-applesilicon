@@ -270,7 +270,7 @@ fn device_phandle(device: &PlatformDeviceInfo) -> Option<u32> {
     property_phandle(device, "phandle").or_else(|| property_phandle(device, "linux,phandle"))
 }
 
-fn phandle_reg(phandle: u32, index: usize) -> Option<(usize, usize)> {
+fn phandle_reg(phandle: u32, index: usize) -> Option<(u64, usize)> {
     let fdt = scarlet::device::fdt::FdtManager::get_manager().get_fdt()?;
     for node in fdt.all_nodes() {
         let node_phandle = node
@@ -281,7 +281,7 @@ fn phandle_reg(phandle: u32, index: usize) -> Option<(usize, usize)> {
             continue;
         }
         let region = node.reg()?.nth(index)?;
-        return Some((region.starting_address as usize, region.size.unwrap_or(0)));
+        return Some((region.starting_address as u64, region.size.unwrap_or(0)));
     }
     None
 }
@@ -348,7 +348,7 @@ fn device_clock_frequency(device: &PlatformDeviceInfo) -> u64 {
 
 fn iomfb_registers(
     device: &PlatformDeviceInfo,
-) -> Result<(Vec<(usize, usize)>, Option<BandwidthRegisters>), &'static str> {
+) -> Result<(Vec<(u64, usize)>, Option<BandwidthRegisters>), &'static str> {
     let mut registers = device
         .get_resources()
         .iter()
@@ -359,7 +359,7 @@ fn iomfb_registers(
                 .end
                 .checked_sub(resource.start)
                 .and_then(|length| length.checked_add(1))
-                .ok_or("apple-dcpext: invalid display register resource")?;
+                .ok_or("apple-dcpext: invalid display register resource")? as usize;
             Ok((resource.start, size))
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
@@ -396,7 +396,7 @@ fn iomfb_registers(
         }
         let resource =
             phandle_reg(phandle, reg).ok_or("apple-dcpext: bw-doorbell resource not found")?;
-        doorbell = resource.0 as u64;
+        doorbell = resource.0;
         registers.push(resource);
         let dcp_index = device
             .property("apple,dcp-index")
@@ -408,7 +408,7 @@ fn iomfb_registers(
     Ok((
         registers,
         Some(BandwidthRegisters {
-            scratch: scratch_resource.0.saturating_add(scratch_offset) as u64,
+            scratch: scratch_resource.0.saturating_add(scratch_offset as u64),
             doorbell,
             doorbell_bit,
         }),
@@ -537,8 +537,8 @@ impl RemoteprocDmaMapper for DcpDmaMapper {
         self.page_size
     }
 
-    fn map(&self, paddr: usize, size: usize) -> Result<u64, RemoteprocError> {
-        if size == 0 || !paddr.is_multiple_of(self.page_size) {
+    fn map(&self, paddr: u64, size: usize) -> Result<u64, RemoteprocError> {
+        if size == 0 || !paddr.is_multiple_of(self.page_size as u64) {
             return Err(RemoteprocError::LoadFailed);
         }
         let size = size
@@ -563,7 +563,7 @@ impl RemoteprocDmaMapper for DcpDmaMapper {
         }
         self.table
             .lock()
-            .map_contiguous(iova, paddr, size, DCP_DART_FLAGS)
+            .map_contiguous(iova, paddr as usize, size, DCP_DART_FLAGS)
             .map_err(|_| RemoteprocError::LoadFailed)?;
         self.dart
             .sync_page_tables()

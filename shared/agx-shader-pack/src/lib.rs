@@ -4,6 +4,8 @@
 #![no_std]
 
 pub mod resident;
+pub mod draw;
+pub mod draw_usc;
 pub use resident::merge_upper_bits;
 
 pub const SCHEMA: u32 = 1;

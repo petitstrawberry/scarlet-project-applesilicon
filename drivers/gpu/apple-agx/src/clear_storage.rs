@@ -108,6 +108,8 @@ pub struct ClearStorage {
     // Old arenas remain mapped/owned here after geometric growth. Never recycle
     // cached FW records merely because public stamps/cursors have advanced.
     heaps: [FirmwareHeap; 7],
+    draw: crate::draw_storage::DrawStorage,
+    has_draw: bool,
     records: [Option<Record>; job_graphics::REGION_COUNT],
     blocks: Vec<u64>,
     progress: Option<ClearProgress>,
@@ -163,6 +165,8 @@ impl ClearStorage {
                     Protection::FirmwareWriteGpuReadShared,
                 )?,
             ],
+            draw: crate::draw_storage::DrawStorage::new()?,
+            has_draw: false,
             records: [None; job_graphics::REGION_COUNT],
             blocks: Vec::new(),
             progress: None,
@@ -642,6 +646,33 @@ impl ClearStorage {
     }
 
     /// # Safety
+    /// Native target preparation and the non-mappable code's generic ownership
+    /// have been established under the same exclusive backing gate.
+    pub unsafe fn prepare_draw(
+        &mut self,
+        uat: &mut Uat,
+        command: &agx_submit_wire::native::DrawCommand,
+        physical: u64,
+        allocation: u64,
+    ) -> Result<(), &'static str> {
+        if self.faulted || !self.native_prepared || self.has_draw {
+            return Err("apple-agx: Draw target is not prepared");
+        }
+        let shaders = self.shaders.ok_or("apple-agx: missing scissor storage")?;
+        unsafe {
+            self.draw.prepare(
+                uat,
+                command,
+                physical,
+                allocation,
+                shaders.cpu + resident::RESIDENT_SIZE,
+            )
+        }?;
+        self.has_draw = true;
+        Ok(())
+    }
+
+    /// # Safety
     /// No UAT lock is held here. Drive observes fresh RX flags for both event
     /// slots, both actual public stamps and can_checkpoint. It publishes/cleans
     /// dirty ranges before RunQueue, excludes competing producers and holds the
@@ -671,6 +702,20 @@ impl ClearStorage {
         }
         .map_err(|_| "apple-agx: invalid mapped native target")?;
         let compiled = unsafe { self.compiled(backing, target.width, target.height) }?;
+        let draw_reads = if self.has_draw {
+            Some(unsafe { self.draw.reads() }?)
+        } else {
+            None
+        };
+        let compiled = CompiledClear {
+            vertex: draw_reads
+                .as_ref()
+                .map(|(stream, resources)| job_graphics::CompiledVertex {
+                    stream: *stream,
+                    resources,
+                }),
+            ..compiled
+        };
         let mut clear = if let Some(progress) = progress {
             unsafe { job_graphics::rearm_clear(self.warm_memory(), progress, compiled) }
         } else {
@@ -721,6 +766,8 @@ impl ClearStorage {
         let target = self.native.ok_or("apple-agx: missing native mapping")?;
         Self::validate_spans(target, spans)?;
         self.faulted = true;
+        unsafe { self.draw.retire_mapping(uat) }?;
+        self.has_draw = false;
         unsafe { uat.unmap_retired_work(TARGET_VA, spans, Protection::GpuReadWrite) }?;
         self.mapping = Mapping::None;
         self.native = None;
@@ -745,6 +792,8 @@ impl ClearStorage {
         spans: &[PhysicalSpan],
     ) -> Result<(), &'static str> {
         let history_poisoned = self.faulted;
+        unsafe { self.draw.retire_mapping(uat) }?;
+        self.has_draw = false;
         if self.mapping == Mapping::Native {
             let target = self
                 .native

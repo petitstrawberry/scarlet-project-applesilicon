@@ -5,3 +5,4 @@ edition = "2024"
 license = "GPL-2.0-only OR MIT"
 
 [dependencies]
+agx-shader-pack = { path = "../agx-shader-pack" }

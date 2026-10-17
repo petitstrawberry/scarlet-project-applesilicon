@@ -362,6 +362,18 @@ impl Bootstrap {
                 .map_err(Fault)?;
             return Err(Unstarted(reason));
         }
+        if let Some(draw) = pending.draw_command() {
+            let (physical, allocation) = pending
+                .code_backing()
+                .ok_or(Fault("apple-agx: admitted Draw lost code ownership"))?;
+            if let Err(reason) =
+                unsafe { storage.prepare_draw(&mut self.uat.lock(), draw, physical, allocation) }
+            {
+                unsafe { storage.abort_native_unstarted(&mut self.uat.lock(), spans) }
+                    .map_err(Fault)?;
+                return Err(Unstarted(reason));
+            }
+        }
         // No UAT mutex crosses RTKit service, which can reenter DMA mapping.
         let mut published = false;
         let result = unsafe {

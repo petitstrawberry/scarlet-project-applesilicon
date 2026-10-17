@@ -129,8 +129,11 @@ fn probe(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
             // The connected worker owns accepted submissions through both
             // event-notified stamps and verified image unmap/TLB retirement.
             unsafe { backend.enable_clear_executor() }?;
+            // Draw uses the same independently driven, owned two-queue path;
+            // native admission additionally pins/validates non-mappable code.
+            unsafe { backend.enable_draw_executor() }?;
             println!(
-                "[apple-agx] native memory/transfers and owned GPU clear queue ready on {}",
+                "[apple-agx] native memory/transfers and owned GPU graphics queue ready on {}",
                 name
             );
         }

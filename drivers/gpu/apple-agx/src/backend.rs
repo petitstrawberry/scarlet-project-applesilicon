@@ -74,6 +74,7 @@ pub struct Backend {
     images: Mutex<Vec<Weak<ImageData>>>,
     buffers: Mutex<Vec<Weak<BufferData>>>,
     clear_enabled: AtomicBool,
+    draw_enabled: AtomicBool,
     clear_wake: Mutex<Option<fn()>>,
     pending: Mutex<Option<PendingClear>>,
     faulted: Mutex<Option<PendingClear>>,
@@ -89,6 +90,7 @@ impl Backend {
             images: Mutex::new(Vec::new()),
             buffers: Mutex::new(Vec::new()),
             clear_enabled: AtomicBool::new(false),
+            draw_enabled: AtomicBool::new(false),
             clear_wake: Mutex::new(None),
             pending: Mutex::new(None),
             faulted: Mutex::new(None),
@@ -147,6 +149,26 @@ impl Backend {
         }
         self.clear_enabled.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Publish Draw only once the worker builds real USC/PPP/VDM packets and
+    /// retains the non-mappable code backing through mapping retirement.
+    /// # Safety
+    /// Initialization is serialized, and every accepted Draw follows the same
+    /// owned completion/fault protocol as a clear, including its code mappings.
+    pub unsafe fn enable_draw_executor(&self) -> Result<(), &'static str> {
+        if !self.clear_ready() {
+            return Err("apple-agx: graphics executor not ready");
+        }
+        self.draw_enabled.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn command_limit(&self) -> u32 {
+        if self.draw_enabled.load(Ordering::Acquire) {
+            wire::DRAW_PACKET_SIZE as u32
+        } else {
+            wire::CLEAR_PACKET_SIZE as u32
+        }
     }
 
     /// The global GPU lease remains held while this value is worker-owned;
@@ -436,7 +458,7 @@ impl GpuBackend for NativeBackend {
                 | GPU_EXECUTION_SUPPORT_IMAGE_UPLOAD
                 | GPU_EXECUTION_SUPPORT_IMAGE_READBACK
                 | if clear {
-                    GPU_EXECUTION_SUPPORT_QUEUE
+                    GPU_EXECUTION_SUPPORT_QUEUE | GPU_EXECUTION_SUPPORT_PRESENTATION
                 } else {
                     0
                 }
@@ -447,13 +469,15 @@ impl GpuBackend for NativeBackend {
             GpuDeviceInfo::new(
                 state,
                 support,
-                if clear {
-                    wire::CLEAR_PACKET_SIZE as u32
+                if clear { self.0.command_limit() } else { 0 },
+            ),
+            FEATURE_LINEAR_TRANSFERS
+                | if clear { wire::GPU_CLEAR_JOB } else { 0 }
+                | if clear && self.0.draw_enabled.load(Ordering::Acquire) {
+                    wire::GPU_DRAW_JOB
                 } else {
                     0
                 },
-            ),
-            FEATURE_LINEAR_TRANSFERS | if clear { wire::GPU_CLEAR_JOB } else { 0 },
             BACKEND_ID,
             &[],
         )
@@ -467,6 +491,11 @@ impl GpuBackend for NativeBackend {
             FEATURE_LINEAR_TRANSFERS
                 | if self.0.clear_ready() {
                     wire::GPU_CLEAR_JOB
+                } else {
+                    0
+                }
+                | if self.0.draw_enabled.load(Ordering::Acquire) {
+                    wire::GPU_DRAW_JOB
                 } else {
                     0
                 },
@@ -485,7 +514,7 @@ impl GpuBackend for NativeBackend {
             backend: Arc::clone(&self.0),
             id: identity()?,
             images: Arc::new(Mutex::new(Vec::new())),
-            buffers: Mutex::new(Vec::new()),
+            buffers: Arc::new(Mutex::new(Vec::new())),
         }))
     }
     fn supports_segmented_image_backing(&self) -> bool {
@@ -590,6 +619,7 @@ impl GpuBackend for NativeBackend {
         let data = Arc::new(BufferData {
             info: GpuBackendBufferInfo::new(identity()?, create.allocation_size),
             physical: create.paddr,
+            flags: create.flags,
         });
         let mut registry = self.0.buffers.lock();
         registry.retain(|entry| entry.strong_count() != 0);
@@ -625,6 +655,8 @@ pub struct PendingClear {
     backend: Arc<Backend>,
     command: Option<ClearCommand>,
     image: Option<Arc<ImageData>>,
+    draw: Option<wire::DrawCommand>,
+    code: Option<Arc<BufferData>>,
     submission: Option<GpuSubmission>,
     lease: u64,
 }
@@ -632,6 +664,15 @@ impl PendingClear {
     /// None is an ordered empty checkpoint; complete it without hardware work.
     pub fn command(&self) -> Option<ClearCommand> {
         self.command
+    }
+    pub fn draw_command(&self) -> Option<&wire::DrawCommand> {
+        self.draw.as_ref()
+    }
+    /// Actual contiguous backing is pinned by the generic owned submission.
+    pub fn code_backing(&self) -> Option<(u64, u64)> {
+        self.code
+            .as_ref()
+            .map(|code| (code.physical, code.info.allocation_size))
     }
     pub fn image_info(&self) -> Option<GpuBackendImageInfo> {
         self.image.as_ref().map(|image| image.info)
@@ -663,6 +704,7 @@ impl Drop for PendingClear {
 struct BufferData {
     info: GpuBackendBufferInfo,
     physical: u64,
+    flags: u32,
 }
 struct Image {
     data: Arc<ImageData>,
@@ -721,12 +763,13 @@ struct Context {
     backend: Arc<Backend>,
     id: u64,
     images: Arc<Mutex<Vec<Attached<ImageData>>>>,
-    buffers: Mutex<Vec<Attached<BufferData>>>,
+    buffers: Arc<Mutex<Vec<Attached<BufferData>>>>,
 }
 
 struct Queue {
     backend: Arc<Backend>,
     images: Arc<Mutex<Vec<Attached<ImageData>>>>,
+    buffers: Arc<Mutex<Vec<Attached<BufferData>>>>,
 }
 impl Queue {
     fn unavailable(&self) -> GpuBackendSubmitError {
@@ -740,7 +783,7 @@ impl Queue {
 impl GpuBackendQueue for Queue {
     fn query_info(&self) -> GpuBackendQueueInfo {
         GpuBackendQueueInfo {
-            max_opaque_command_size: wire::CLEAR_PACKET_SIZE as u32,
+            max_opaque_command_size: self.backend.command_limit(),
         }
     }
     fn submit(&self, _commands: &[u8]) -> Result<(), GpuBackendSubmitError> {
@@ -752,7 +795,7 @@ impl GpuBackendQueue for Queue {
         1
     }
     fn async_command_limit(&self) -> u32 {
-        wire::CLEAR_PACKET_SIZE as u32
+        self.backend.command_limit()
     }
 
     fn enqueue(&self, submission: GpuSubmission) -> Result<(), GpuBackendEnqueueError> {
@@ -762,7 +805,24 @@ impl GpuBackendQueue for Queue {
                 submission,
             ));
         }
-        let command = if submission.commands().is_empty() {
+        let draw = if submission.commands().len() == wire::DRAW_PACKET_SIZE
+            && self.backend.draw_enabled.load(Ordering::Acquire)
+        {
+            match wire::decode_draw(submission.commands()) {
+                Ok(draw) => Some(draw),
+                Err(_) => {
+                    return Err(GpuBackendEnqueueError::Rejected(
+                        GpuBackendSubmitError::Rejected("apple-agx: invalid Draw command"),
+                        submission,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let command = if let Some(draw) = &draw {
+            Some(draw.clear)
+        } else if submission.commands().is_empty() {
             None
         } else {
             match wire::decode_clear(submission.commands()) {
@@ -814,6 +874,37 @@ impl GpuBackendQueue for Queue {
                 ));
             }
             Some(Arc::clone(image))
+        } else {
+            None
+        };
+        let Some(buffers) = self.buffers.try_lock() else {
+            return Err(GpuBackendEnqueueError::Busy(submission));
+        };
+        let code = if let Some(draw) = &draw {
+            let Some(attached) = buffers.iter().find(|entry| entry.token == draw.code_token) else {
+                return Err(GpuBackendEnqueueError::Rejected(
+                    GpuBackendSubmitError::Rejected(
+                        "apple-agx: Draw code is not attached to this context",
+                    ),
+                    submission,
+                ));
+            };
+            let code = &attached.resource;
+            if draw
+                .validate_allocation(
+                    code.info.allocation_size,
+                    code.flags & GPU_BUFFER_FLAG_CPU_VISIBLE != 0,
+                )
+                .is_err()
+            {
+                return Err(GpuBackendEnqueueError::Rejected(
+                    GpuBackendSubmitError::Rejected(
+                        "apple-agx: Draw code backing is mappable or out of bounds",
+                    ),
+                    submission,
+                ));
+            }
+            Some(Arc::clone(code))
         } else {
             None
         };
@@ -873,12 +964,15 @@ impl GpuBackendQueue for Queue {
             backend: Arc::clone(&self.backend),
             command,
             image,
+            draw,
+            code,
             submission: Some(submission),
             lease: token,
         });
         drop(waker);
         drop(pending);
         drop(active);
+        drop(buffers);
         drop(images);
         wake();
         Ok(())
@@ -977,6 +1071,7 @@ impl GpuBackendContext for Context {
         Ok(Arc::new(Queue {
             backend: Arc::clone(&self.backend),
             images: Arc::clone(&self.images),
+            buffers: Arc::clone(&self.buffers),
         }))
     }
     fn attach_image(&self, image: &dyn GpuBackendImage) -> Result<u64, &'static str> {

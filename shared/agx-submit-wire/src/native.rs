@@ -10,7 +10,12 @@ pub const MAGIC: [u8; 4] = *b"AGX1";
 pub const VERSION: u32 = 1;
 pub const LINEAR_BGRA_TRANSFER: u64 = 1 << 0;
 pub const GPU_CLEAR_JOB: u64 = 1 << 1;
-pub const KNOWN_FEATURES: u64 = LINEAR_BGRA_TRANSFER | GPU_CLEAR_JOB;
+pub const GPU_DRAW_JOB: u64 = 1 << 2;
+pub const KNOWN_FEATURES: u64 = LINEAR_BGRA_TRANSFER | GPU_CLEAR_JOB | GPU_DRAW_JOB;
+
+#[path = "native_draw.rs"]
+mod draw;
+pub use draw::*;
 pub const DESCRIPTOR_SIZE: usize = 16;
 
 /// One bounded userspace command. This is not an Apple firmware record.
@@ -156,7 +161,8 @@ mod tests {
             *b"AGX1\x01\0\0\0\x01\0\0\0\0\0\0\0"
         );
         assert_eq!(parse_descriptor(&descriptor(3)), Ok(3));
-        assert!(parse_descriptor(&descriptor(4)).is_err());
+        assert_eq!(parse_descriptor(&descriptor(7)), Ok(7));
+        assert!(parse_descriptor(&descriptor(8)).is_err());
         assert!(parse_descriptor(&[]).is_err());
     }
 

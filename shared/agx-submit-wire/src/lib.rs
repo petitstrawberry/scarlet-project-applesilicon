@@ -10,6 +10,7 @@ compile_error!("AGX firmware work records require a little-endian host");
 
 pub mod buffer;
 pub mod compute;
+pub mod draw;
 pub mod graphics;
 pub mod microsequence;
 pub mod native;

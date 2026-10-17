@@ -31,6 +31,8 @@ pub mod bootstrap;
 #[cfg(target_os = "none")]
 mod clear_storage;
 #[cfg(target_os = "none")]
+mod draw_storage;
+#[cfg(target_os = "none")]
 pub mod job_compute;
 #[cfg(any(target_os = "none", test))]
 pub mod job_graphics;

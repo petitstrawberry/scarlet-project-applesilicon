@@ -20,7 +20,10 @@ const FEATURE_LINEAR_TRANSFERS: u64 = 1;
 const STATE_UNAVAILABLE: u8 = 0;
 const STATE_READY: u8 = 1;
 const STATE_LOST: u8 = 2;
-const ALLOWED_USAGE: u32 = GPU_IMAGE_USAGE_TRANSFER_DST | GPU_IMAGE_USAGE_TRANSFER_SRC;
+const ALLOWED_USAGE: u32 = GPU_IMAGE_USAGE_TRANSFER_DST
+    | GPU_IMAGE_USAGE_TRANSFER_SRC
+    | GPU_IMAGE_USAGE_RENDER_TARGET
+    | GPU_IMAGE_USAGE_PRESENTABLE;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 const BACKING_GRANULE: u64 = 0x4000;
 const PHYSICAL_LIMIT: u64 = 1 << 40;
@@ -679,6 +682,27 @@ impl GpuBackendImage for Image {
     fn display_resource(&self) -> Option<GpuDisplayResource> {
         None
     }
+    fn linear_display_info(&self) -> Option<GpuBackendLinearDisplayInfo> {
+        let image = &self.data;
+        if image.info.usage & GPU_IMAGE_USAGE_PRESENTABLE == 0
+            || image.info.format != GPU_IMAGE_FORMAT_BGRA8_UNORM
+            || image.info.mip_levels != 1
+            || image.info.array_layers != 1
+            || image.info.cube
+            || image.layout.modifier != 0
+            || image.layout.plane_count != 1
+        {
+            return None;
+        }
+        let plane = image.layout.planes[0];
+        // The generic GpuImage combines this layout with the actual backing
+        // owner and physical segments; metadata Arcs cannot pin scanout DMA.
+        Some(GpuBackendLinearDisplayInfo::new(
+            plane.offset,
+            plane.row_pitch,
+            scarlet::device::graphics::PixelFormat::BGRA8888,
+        ))
+    }
 }
 impl GpuBackendBuffer for Buffer {
     fn query_info(&self) -> GpuBackendBufferInfo {
@@ -773,7 +797,8 @@ impl GpuBackendQueue for Queue {
                 .validate_extent(image.info.width, image.info.height)
                 .is_err()
                 || image.info.format != GPU_IMAGE_FORMAT_BGRA8_UNORM
-                || image.info.usage & GPU_IMAGE_USAGE_TRANSFER_DST == 0
+                || image.info.usage & (GPU_IMAGE_USAGE_TRANSFER_DST | GPU_IMAGE_USAGE_RENDER_TARGET)
+                    == 0
                 || image.info.mip_levels != 1
                 || image.info.array_layers != 1
                 || image.info.cube

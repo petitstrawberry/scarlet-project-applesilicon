@@ -397,6 +397,7 @@ impl ClearStorage {
             rsrc_spec: p.rsrc_spec,
         };
         Ok(CompiledClear {
+            vertex: None,
             pass: Bgra8Pass {
                 width,
                 height,

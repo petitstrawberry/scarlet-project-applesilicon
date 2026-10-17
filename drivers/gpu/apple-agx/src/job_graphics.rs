@@ -238,8 +238,9 @@ impl ClearBacking for GpuOnlyTarget {
 }
 /// Actual compiler-produced pipelines, code and descriptors in final resident
 /// storage. Pipeline order is clear-background, EOT/store, partial-reload.
-/// pass.partial_eot must reuse EOT. This supports one linear BGRA8 color target,
-/// no depth/stencil, no draws, no multisampling and no array layers.
+/// pass.partial_eot must reuse EOT. One linear BGRA8 target, no depth/stencil,
+/// multisampling or array layers. An optional actual compiler-backed vertex
+/// stream adds primitives to the same render pass after its background clear.
 pub struct CompiledClear<'a, T = ClearTarget<'a>> {
     pub pass: Bgra8Pass,
     pub pipelines: [ResidentRead<'a>; 3],
@@ -249,6 +250,27 @@ pub struct CompiledClear<'a, T = ClearTarget<'a>> {
     /// and scissor/depth-bias records. Its owner remains borrowed with the job.
     pub descriptors: [ResidentRead<'a>; 1],
     pub target: T,
+    pub vertex: Option<CompiledVertex<'a>>,
+}
+/// Kernel-encoded primitive stream and its actual resident compiler resources.
+/// The parent owns all underlying mappings through retirement, including the
+/// stream-overread allowance. This is never an unvalidated userspace VDM blob.
+pub struct CompiledVertex<'a> {
+    pub stream: ResidentRead<'a>,
+    pub resources: &'a [ResidentRead<'a>],
+}
+impl<T> CompiledClear<'_, T> {
+    fn inputs(&self) -> impl Iterator<Item = &ResidentRead<'_>> {
+        self.pipelines
+            .iter()
+            .chain(self.code.iter())
+            .chain(self.descriptors.iter())
+            .chain(
+                self.vertex
+                    .iter()
+                    .flat_map(|v| core::iter::once(&v.stream).chain(v.resources.iter())),
+            )
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub struct ClearConfig {
@@ -553,6 +575,23 @@ fn validate<T: ClearBacking>(
             return Err(Error::InvalidAddress);
         }
     }
+    if let Some(vertex) = &compiled.vertex {
+        if vertex.resources.is_empty()
+            || vertex.resources.len() > 16
+            || vertex.stream.bytes.len() < VDM_SIZE
+            || vertex.stream.bytes.len() > VDM_RESIDENT_SIZE
+        {
+            return Err(Error::InvalidValue);
+        }
+        for input in core::iter::once(&vertex.stream).chain(vertex.resources.iter()) {
+            input.range().validate(4)?;
+            if input.gpu >= 1 << 39
+                || overlaps(input.gpu, input.bytes.len(), target.address, target.length)
+            {
+                return Err(Error::InvalidAddress);
+            }
+        }
+    }
     // Every borrowed pipeline/descriptor must remain outside the output and
     // mutable arena. Same-address aliases in canonical/44-bit form are rejected.
     for (i, (region, r)) in bindings.iter().zip(req.regions).enumerate() {
@@ -594,12 +633,7 @@ fn validate<T: ClearBacking>(
                 return Err(Error::InvalidValue);
             }
         }
-        for input in compiled
-            .pipelines
-            .iter()
-            .chain(compiled.code.iter())
-            .chain(compiled.descriptors.iter())
-        {
+        for input in compiled.inputs() {
             let other = input.bytes.as_ptr() as usize;
             if overlaps(region.gpu, region.size, input.gpu, input.bytes.len())
                 || cpu < other + input.bytes.len() && other < cpu + region.size
@@ -646,12 +680,7 @@ fn validate<T: ClearBacking>(
                 return Err(Error::InvalidValue);
             }
         }
-        for input in compiled
-            .pipelines
-            .iter()
-            .chain(compiled.code.iter())
-            .chain(compiled.descriptors.iter())
-        {
+        for input in compiled.inputs() {
             if overlaps(*block, buffer::TVB_BLOCK_SIZE, input.gpu, input.bytes.len()) {
                 return Err(Error::InvalidValue);
             }
@@ -776,7 +805,10 @@ pub unsafe fn prepare_clear<'a, T: ClearBacking>(
         a(FragmentBarrier),
         a(FragmentJob),
     ];
-    let vdm = range(Vdm);
+    let vdm = compiled
+        .vertex
+        .as_ref()
+        .map_or(range(Vdm), |v| v.stream.range());
     let scene_user = a(SceneUser);
     let stats = a(BufferStats);
     let threshold = a(Threshold);
@@ -831,7 +863,7 @@ pub unsafe fn prepare_clear<'a, T: ClearBacking>(
         scene,
         GpuRange {
             address: vdm.address,
-            length: VDM_SIZE,
+            length: vdm.length,
         },
         c.fragment_event_slot,
         value,
@@ -1099,10 +1131,13 @@ pub unsafe fn rearm_clear<'a, T: ClearBacking>(
         a(FragmentBarrier),
         a(FragmentJob),
     ];
-    let vdm = GpuRange {
-        address: a(Vdm),
-        length: VDM_SIZE,
-    };
+    let vdm = compiled.vertex.as_ref().map_or(
+        GpuRange {
+            address: a(Vdm),
+            length: VDM_SIZE,
+        },
+        |v| v.stream.range(),
+    );
     let scene_user = a(SceneUser);
     let stats = a(BufferStats);
     let mut dirty = [(0, 0); REGION_COUNT];
@@ -1297,6 +1332,7 @@ mod tests {
             bytes: &descriptors.0[..512],
         }];
         let compiled = CompiledClear {
+            vertex: None,
             pass: Bgra8Pass {
                 width: 67,
                 height: 35,
@@ -1429,6 +1465,7 @@ mod tests {
                 let range = compiled.target.range();
                 let pitch = compiled.target.row_pitch;
                 let inputs = || CompiledClear {
+                    vertex: None,
                     pass,
                     pipelines,
                     code,
@@ -1629,6 +1666,7 @@ mod tests {
                 }
                 .unwrap();
                 let inputs = CompiledClear {
+                    vertex: None,
                     pass,
                     pipelines,
                     code,
@@ -1725,6 +1763,7 @@ mod tests {
                         m,
                         c,
                         CompiledClear {
+                            vertex: None,
                             pass,
                             pipelines,
                             code,
@@ -1767,6 +1806,80 @@ mod tests {
             });
         }
     }
+    #[test]
+    fn primitive_stream_is_borrowed_without_copy_and_aliases_fail_before_writes() {
+        for firmware in [Firmware::V12_3, Firmware::V13_5] {
+            fixture(firmware, |m, c, compiled, _| {
+                let stream = Aligned([0xb1; 0x8000]);
+                let shader = Aligned([0xb2; 0x8000]);
+                let resources = [ResidentRead {
+                    gpu: 0x1140000000,
+                    bytes: &shader.0[..128],
+                }];
+                let stream_va = 0x1800000000;
+                let compiled = CompiledClear {
+                    vertex: Some(CompiledVertex {
+                        stream: ResidentRead {
+                            gpu: stream_va,
+                            bytes: &stream.0[..VDM_RESIDENT_SIZE],
+                        },
+                        resources: &resources,
+                    }),
+                    ..compiled
+                };
+                let pointer = m.regions[RegionId::VertexJob as usize].bytes.as_ptr();
+                ALLOCATIONS.with(|n| n.set(Some(0)));
+                let job = unsafe { prepare_clear(m, c, compiled) }.unwrap();
+                let count = ALLOCATIONS.with(|n| n.replace(None).unwrap());
+                assert_eq!(count, 0);
+                drop(job); // Unpublished builder: no device has acquired it.
+                let offset = match firmware {
+                    Firmware::V12_3 => {
+                        core::mem::offset_of!(agx_submit_wire::raw123::RunVertex, job_params1)
+                    }
+                    Firmware::V13_5 => {
+                        core::mem::offset_of!(agx_submit_wire::raw135::RunVertex, job_params1)
+                    }
+                } + core::mem::offset_of!(
+                    agx_submit_wire::raw123::VertexJobParameters1,
+                    vdm_ctrl_stream_base
+                );
+                let encoded =
+                    unsafe { core::ptr::read_unaligned(pointer.add(offset).cast::<Le64>()) };
+                assert_eq!(encoded.get(), stream_va);
+                assert!(stream.0.iter().all(|v| *v == 0xb1));
+                assert!(shader.0.iter().all(|v| *v == 0xb2));
+            });
+            fixture(firmware, |m, c, compiled, _| {
+                let stream = Aligned([0xb1; 0x8000]);
+                let resources = [compiled.code[0]];
+                let pointer = m.regions[RegionId::VertexJob as usize].bytes.as_ptr();
+                let compiled = CompiledClear {
+                    vertex: Some(CompiledVertex {
+                        stream: ResidentRead {
+                            gpu: compiled.target.gpu,
+                            bytes: &stream.0[..VDM_RESIDENT_SIZE],
+                        },
+                        resources: &resources,
+                    }),
+                    ..compiled
+                };
+                assert!(matches!(
+                    unsafe { prepare_clear(m, c, compiled) },
+                    Err(Error::InvalidAddress)
+                ));
+                // Preflight must not partially initialize even the first job.
+                assert!(
+                    unsafe {
+                        core::slice::from_raw_parts(pointer, graphics::vertex_job_size(firmware))
+                    }
+                    .iter()
+                    .all(|v| *v == 0)
+                );
+            });
+        }
+    }
+
     #[test]
     fn records_use_source_order_notifier_threshold_and_vdm_packet() {
         for firmware in [Firmware::V12_3, Firmware::V13_5] {

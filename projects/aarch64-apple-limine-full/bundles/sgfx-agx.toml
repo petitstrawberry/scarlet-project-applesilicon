@@ -4,3 +4,10 @@
 kind = "script"
 source = "sgfx-agx/install.sh"
 to = "/lib/sgfx"
+
+[[layers]]
+kind = "cargo"
+source = "../../../userspace/sgfx-agx-smoke"
+package = "sgfx-agx-smoke"
+bin = "sgfx-agx-smoke"
+to = "/bin/sgfx-agx-smoke"

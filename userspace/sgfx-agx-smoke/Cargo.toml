@@ -1,0 +1,18 @@
+[package]
+name = "sgfx-agx-smoke"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+description = "Real Scarlet AGX SGFX v2 transfer smoke test"
+
+[dependencies]
+sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "22c0ce20ae5d86869da7ac7c612028163c069010" }
+sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf42b75489504e1765183d37f6131f54c", features = ["backend-abi"] }
+
+[target.'cfg(target_os = "scarlet")'.dependencies]
+sgfx-backend-loader = { git = "https://github.com/petitstrawberry/sgfx", rev = "22c0ce20ae5d86869da7ac7c612028163c069010" }
+gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148", default-features = false, features = ["std"] }
+scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("scarlet"))'] }

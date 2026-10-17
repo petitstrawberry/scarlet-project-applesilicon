@@ -236,6 +236,7 @@ impl FirmwareHeap {
             slab_pages(length, alignment).ok_or("apple-agx: invalid firmware allocation")?;
         let last_index = self.slabs.len().saturating_sub(1);
         if let Some(slab) = self.slabs.last_mut()
+            && (slab.gpu | slab.pages.as_vaddr() as u64) & (alignment as u64 - 1) == 0
             && let Some((offset, end)) = placement(slab.cursor, length, alignment, slab.capacity())
         {
             slab.cursor = end;
@@ -250,8 +251,13 @@ impl FirmwareHeap {
         let bytes = pages
             .checked_mul(PAGE_SIZE as usize)
             .ok_or("apple-agx: slab size overflow")?;
-        let end = self
+        let gpu_alignment = alignment.max(PAGE_SIZE as usize) as u64;
+        let gpu = self
             .next_gpu
+            .checked_add(gpu_alignment - 1)
+            .map(|address| address & !(gpu_alignment - 1))
+            .ok_or("apple-agx: slab alignment overflow")?;
+        let end = gpu
             .checked_add(bytes as u64)
             .filter(|end| *end <= self.end_gpu)
             .ok_or("apple-agx: firmware heap VA exhausted")?;
@@ -259,7 +265,7 @@ impl FirmwareHeap {
             .try_reserve(1)
             .map_err(|_| "apple-agx: slab metadata allocation failed")?;
         // PMM already zeroes the entire owned payload. Do not zero it twice.
-        let backing = ContiguousPages::new_aligned(pages * CPU_PAGES, PAGE_SIZE as usize)
+        let backing = ContiguousPages::new_aligned(pages * CPU_PAGES, gpu_alignment as usize)
             .ok_or("apple-agx: resident firmware slab allocation failed")?;
         let span = [PhysicalSpan {
             address: backing.as_paddr(),
@@ -268,11 +274,10 @@ impl FirmwareHeap {
         // SAFETY: owner is retained below without further fallible allocation;
         // map_firmware preflights the whole range before writing any leaf PTE.
         if self.work_vm {
-            unsafe { uat.map_work_lower(self.next_gpu, &span, self.protection) }?;
+            unsafe { uat.map_work_lower(gpu, &span, self.protection) }?;
         } else {
-            unsafe { uat.map_firmware(self.next_gpu, &span, self.protection) }?;
+            unsafe { uat.map_firmware(gpu, &span, self.protection) }?;
         }
-        let gpu = self.next_gpu;
         self.slabs.push(Slab {
             pages: backing,
             gpu,

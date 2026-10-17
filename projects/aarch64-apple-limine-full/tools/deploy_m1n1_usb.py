@@ -636,6 +636,15 @@ def enable_avd_pmgr(args, p):
             warn_or_raise(args.avd_pmgr, f"failed to enable PMGR for {path}: {exc}", exc)
 
 
+def patch_agx_guest_payload(args, payload):
+    import apple_agx_dtb
+
+    patched, changed = apple_agx_dtb.patch_payload_bytes(payload, args.m1n1)
+    action = "Patched" if changed else "Guest DTB already has"
+    print(f"{action} M1 AGX calibration placeholders (inner m1n1 fills actual data)")
+    return patched
+
+
 def patch_dcpext_guest_payload(args, payload):
     if args.dcpext_dtb_patch == "off":
         return payload
@@ -698,6 +707,7 @@ def start_guest(args):
     hv.init()
 
     payload = args.payload.read_bytes()
+    payload = patch_agx_guest_payload(args, payload)
     payload = patch_dcpext_guest_payload(args, payload)
     payload = patch_avd_guest_payload(args, hv.adt, payload)
     enable_avd_pmgr(args, p)
@@ -764,7 +774,8 @@ def start_guest_bare(args):
     payload_path = args.payload
     payload_tempdir = None
     original_payload = args.payload.read_bytes()
-    payload = patch_dcpext_guest_payload(args, original_payload)
+    payload = patch_agx_guest_payload(args, original_payload)
+    payload = patch_dcpext_guest_payload(args, payload)
     patched_payload = patch_avd_guest_payload(args, u.adt, payload)
     if patched_payload != original_payload:
         payload_tempdir = tempfile.TemporaryDirectory(prefix="scarlet-runtime-payload-")
@@ -948,9 +959,11 @@ def main():
                 "llvm-objcopy",
                 "llvm-objdump",
                 "llvm-nm",
+                "dtc",
+                "fdtoverlay",
+                "fdtget",
+                "fdtput",
             ]
-            if args.dcpext_dtb_patch != "off" or args.avd_dtb_patch != "off":
-                required_commands.extend(("dtc", "fdtoverlay", "fdtget"))
             ensure_commands(required_commands)
     except RuntimeError as exc:
         print(f"deployment environment error: {exc}", file=sys.stderr)

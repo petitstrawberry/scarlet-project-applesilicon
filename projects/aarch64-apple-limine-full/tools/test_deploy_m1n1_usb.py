@@ -283,6 +283,11 @@ class ChainloadFailureTests(unittest.TestCase):
                 mock.patch.object(MODULE, "open_proxy", return_value=(iface, proxy)),
                 mock.patch.object(
                     MODULE,
+                    "patch_agx_guest_payload",
+                    side_effect=lambda _args, data: data + b"-agx",
+                ),
+                mock.patch.object(
+                    MODULE,
                     "patch_dcpext_guest_payload",
                     side_effect=lambda _args, data: data + b"-dcpext",
                 ),
@@ -296,7 +301,7 @@ class ChainloadFailureTests(unittest.TestCase):
                 MODULE.start_guest(args)
 
             hv.load_raw.assert_called_once_with(
-                b"payload-dcpext-avd",
+                b"payload-agx-dcpext-avd",
                 args.entry_point,
             )
             iface.writemem.assert_called_once_with(args.image_addr, b"image", True)
@@ -346,6 +351,11 @@ class ChainloadFailureTests(unittest.TestCase):
                     },
                 ),
                 mock.patch.object(MODULE, "open_proxy", return_value=(iface, proxy)),
+                mock.patch.object(
+                    MODULE,
+                    "patch_agx_guest_payload",
+                    side_effect=lambda _args, data: data,
+                ),
                 mock.patch.object(MODULE, "wait_for_device"),
                 mock.patch.object(MODULE.time, "sleep"),
                 mock.patch.object(

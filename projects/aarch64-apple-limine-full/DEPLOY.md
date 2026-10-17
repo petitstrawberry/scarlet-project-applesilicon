@@ -25,10 +25,12 @@ Docker 内で `make apple_m1_defconfig && make` を実行する。
 ## 2. Scarlet イメージビルド
 
 ```bash
-cargo scarlet image --project projects/aarch64-apple-limine-full
+cargo scarlet image --project projects/aarch64-apple-limine-full --image boot --release
 ```
 
-出力：`.scarlet/images/limine-aarch64-apple-full.img`（208MB）
+出力：`.scarlet/images/limine-aarch64-apple-full.img`。現在のbase＋CLI＋SGFX構成は80MiB。
+このコマンドはrootfsを生成せず、initramfsから起動する。開発用バイナリは
+RAM起動枠の1GiBを超える場合があるため、実機起動には`--release`を指定する。
 
 ## 3. デプロイ（m1n1 HV モード）
 
@@ -57,6 +59,16 @@ python3 projects/aarch64-apple-limine-full/tools/deploy_m1n1_usb.py \
 `--no-build`はScarlet imageだけを対象とし、m1n1/U-Boot payloadは
 chainload前に検査される。デフォルトの`--payload-build auto`は入力変更時だけ
 payloadを再生成する。`always`は強制再生成、`never`はstale時に停止する。
+
+M1/t8103ではHV・bare両モードとも、DCPext/AVDパッチより先に
+`apple_agx_dtb.py`を必ず適用する。`/reserved-memory`へ`hw-cal-a`・`hw-cal-b`・
+`globals`の空の`no-map`付き無効ノードを用意し、GPUの`memory-region`と
+`memory-region-names`へ3領域を追加する。既存の`ttbs`・`pagetables`・`handoff`と
+合わせて6領域が名前・phandleで対応する。内側m1n1が実際の校正データを生成し、
+物理アドレス・サイズ・`debug,*-size`を設定してからU-Bootへ渡す。
+パッチは元のm1n1本体と圧縮U-Bootを保持してDTBだけを変更し、再適用しても変化しない。
+非ゼロの予約アドレスが既に設定されたDTBは拒否するため、起動後DTBを流用せず、
+ビルドで生成した起動前payloadを使用する。
 
 デフォルトでは `deploy_m1n1_usb.py` が m1n1 の live ADT から
 `/arm-io/avd` と `/arm-io/dart-avd` を読み、guest payload 内 DTB に
@@ -94,6 +106,7 @@ deploy_m1n1_usb.py
   ├─ UartInterface() 新規接続      (run_guest.py と同じ)
   ├─ ProxyUtils(heap_size=128MB)
   ├─ hv.init()                    (HV 初期化, vUART マップ)
+  ├─ AGX DTB patch                (M1校正3ノード＋GPU予約6領域参照)
   ├─ DCPext DTB patch             (J293固定Type-C構成 → guest payload DTB)
   ├─ AVD DTB patch                (live ADT → guest payload DTB)
   ├─ PMGR power enable            (/arm-io/dart-avd, /arm-io/avd)

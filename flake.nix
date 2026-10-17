@@ -149,6 +149,10 @@
             shellHook = ''
               export PATH="${rustToolchain}/bin:$PATH"
               export SCARLET_RUST_ACTIVE_BIN="${rustToolchain}/bin"
+              # Adding cross GCC to the shell must not select it for host
+              # configure checks (for example Vulkan-Headers' CMake project).
+              export CC="${pkgs.clang}/bin/clang"
+              export CXX="${pkgs.clang}/bin/clang++"
               # Default cross C builds to plain Clang, without the native Nix
               # wrapper's host libc headers and hardening flags. cc-rs prefers
               # CC_<target> over TARGET_CC, so an application can still pick

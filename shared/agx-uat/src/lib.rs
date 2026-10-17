@@ -132,6 +132,8 @@ pub enum Protection {
     FirmwareGpuSharedReadWrite,
     FirmwareGpuPrivateReadWrite,
     FirmwareWriteGpuReadPrivate,
+    /// FW read/write, GPU read-only, with uncached/coherent FW attributes.
+    FirmwareWriteGpuReadShared,
     FirmwareMmioReadWrite,
     FirmwareMmioReadOnly,
 }
@@ -147,6 +149,7 @@ impl Protection {
             Self::FirmwareGpuSharedReadWrite => (0, 1, 1, 2),
             Self::FirmwareGpuPrivateReadWrite => (0, 1, 1, 0),
             Self::FirmwareWriteGpuReadPrivate => (1, 1, 1, 0),
+            Self::FirmwareWriteGpuReadShared => (1, 1, 1, 2),
             Self::FirmwareMmioReadWrite => (1, 1, 0, 1),
             Self::FirmwareMmioReadOnly => (1, 0, 0, 1),
         };

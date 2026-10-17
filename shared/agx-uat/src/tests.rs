@@ -156,6 +156,12 @@ fn m1_permissions_match_asahi_protection_records() {
         Protection::FirmwareGpuSharedReadWrite.pte(0).unwrap(),
         0x00e0_0000_0000_040b
     );
+    // Asahi PROT_GPU_RO_FW_PRIV_RW.as_uncached(): only AttrIndex changes.
+    let private = Protection::FirmwareWriteGpuReadPrivate.pte(0).unwrap();
+    let shared = Protection::FirmwareWriteGpuReadShared.pte(0).unwrap();
+    assert_eq!(shared, 0x00e0_0000_0000_044b);
+    assert_eq!(shared ^ private, 2 << 2);
+    assert_eq!((shared >> 6) & 3, 1); // Do not grant GPU write access.
     assert_eq!(
         Protection::FirmwarePrivateReadWrite.pte(0).unwrap(),
         0x00c0_0000_0000_0443

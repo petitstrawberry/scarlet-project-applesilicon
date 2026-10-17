@@ -134,6 +134,19 @@ layouts, including the last 1024 bytes of a USC window, odd extents, maximum
 dimension, minimum pitch and maximum PBE pitch. Rust tests compare every USC
 and image descriptor byte against those independent fixtures.
 
+For a reusable executor, after both previous jobs and required firmware
+cache/TLB accesses retire, `rebind_target(bytes, Config) -> Result<u64, Error>`
+changes only the texture descriptor, PBE descriptor and 16-byte colour uniform.
+Keep the same initialized slab address and USC base. The return value is the new
+image's padded required capacity (the initial `Resident.image_required_len` is
+a snapshot). `REBIND_RANGES` lists the three modified byte ranges for cache
+publication. Code, all USC programs, sampler and the parent's extra64B remain
+byte-identical. Update the next job's dimensions, pitch, owner, merge/scissor
+values separately; the API neither resets nor rearms live workqueues. No pixels
+are copied and no heap allocation occurs. Failed updates preserve the previous
+target/colour completely. The two warm-rebinding tests bring the host total to
+twelve; all pass, together with `aarch64-unknown-none` library checking.
+
 `merge_upper_bits(dimension)` uses the exact m1n1 `TAN_60 = 1.732051` binary64
 constant and one u64 integer division, rounding the final binary32 result to
 nearest, ties to even. No FP or softfloat is used. Pre-rounding the constant to

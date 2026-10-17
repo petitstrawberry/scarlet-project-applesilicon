@@ -393,6 +393,49 @@ pub fn set_clear_color(resident: &mut [u8], rgba_bits: [u32; 4]) -> Result<(), E
     Ok(())
 }
 
+/// Byte ranges modified by rebind_target, for the caller's cache publication.
+/// Cache operations may round these ranges to the CPU's cache-line boundaries.
+pub const REBIND_RANGES: [(usize, usize); 3] = [
+    (TEXTURE_OFFSET, TEXTURE_SIZE),
+    (CLEAR_COLOR_OFFSET, 16),
+    (PBE_OFFSET, PBE_SIZE),
+];
+
+/// Retarget an already initialized, unchanged-address resident shader slab.
+/// Returns AIL's required padded image capacity. All checks precede any write.
+/// Only texture/PBE descriptors and the clear uniform change; no shader, USC,
+/// sampler, scissor, pixel data or trailing storage is touched or copied.
+///
+/// Caller must establish BOTH previous vertex and fragment retirement plus any
+/// required firmware cache/TLB retirement before mutating these shared bytes.
+/// The next job must use the new image dimensions, pitch, target owner/scissor,
+/// and merge values, and retain that owner through completion. Publish these
+/// descriptor/uniform writes before publishing the next workqueue entries.
+/// This function neither rearms queues nor resets firmware-owned memory.
+pub fn rebind_target(out: &mut [u8], config: Config) -> Result<u64, Error> {
+    if out.len() < RESIDENT_SIZE {
+        return Err(Error::BufferTooSmall);
+    }
+    window_offset(
+        config.usc_base,
+        config.resident_gpu,
+        RESIDENT_SIZE as u64,
+        RESIDENT_ALIGNMENT,
+    )?;
+    config.image.validate()?;
+    let required = config.image.required_len()?;
+    color_valid(config.clear_rgba_bits)?;
+    if config.resident_gpu < config.image.gpu_va + config.image.byte_len
+        && config.image.gpu_va < config.resident_gpu + RESIDENT_SIZE as u64
+    {
+        return Err(Error::Overlap);
+    }
+    texture_write(&mut out[TEXTURE_OFFSET..], config.image);
+    pbe_write(&mut out[PBE_OFFSET..], config.image);
+    color_write(out, config.clear_rgba_bits);
+    Ok(required)
+}
+
 /// Cold-boot initialization: copies only the three small shader binaries once;
 /// descriptors, pipelines and uniforms are encoded into caller resident bytes.
 /// No heap allocation, command staging buffer, image read/write or pixel copy.

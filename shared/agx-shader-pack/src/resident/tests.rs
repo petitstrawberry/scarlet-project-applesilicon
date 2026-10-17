@@ -373,6 +373,99 @@ fn warm_colour_update_changes_only_uniform_and_rejects_nonfinite() {
 }
 
 #[test]
+fn warm_target_rebind_matches_mesa_without_touching_cold_bytes() {
+    let mut out = [0xa5; RESIDENT_SIZE + 64];
+    let cfg = config();
+    let programs = initialize(&mut out, cfg).unwrap();
+    let before = out;
+    for case in RELOCATED.split("{\"usc_base\":").skip(1) {
+        // Reuse one unchanged-address slab, while moving/changing the image.
+        let cfg = Config {
+            image: image(case),
+            clear_rgba_bits: [0, 0x3f800000, 0, 0x3f800000],
+            ..cfg
+        };
+        assert_eq!(
+            rebind_target(&mut out, cfg).unwrap(),
+            number(after(case, "image"), "size")
+        );
+        assert_eq!(
+            &out[TEXTURE_OFFSET..TEXTURE_OFFSET + 24],
+            bytes(after(case, "image"), "texture")
+        );
+        assert_eq!(
+            &out[PBE_OFFSET..PBE_OFFSET + 24],
+            bytes(after(case, "image"), "pbe")
+        );
+        for (i, bit) in cfg.clear_rgba_bits.into_iter().enumerate() {
+            assert_eq!(read32(&out, CLEAR_COLOR_OFFSET + i * 4), bit);
+        }
+        for i in 0..out.len() {
+            if !REBIND_RANGES
+                .iter()
+                .any(|(start, len)| i >= *start && i < start + len)
+            {
+                assert_eq!(out[i], before[i], "modified cold/extra byte {i:#x}");
+            }
+        }
+    }
+    assert_eq!(programs.clear.usc, 0x10184);
+    assert_eq!(programs.load.usc, 0x101c4);
+    assert_eq!(programs.eot.usc, 0x10204);
+}
+
+#[test]
+fn failed_rebind_preserves_previous_valid_target_and_colour() {
+    let mut out = [0xa5; RESIDENT_SIZE + 64];
+    let cfg = config();
+    initialize(&mut out, cfg).unwrap();
+    let before = out;
+    for bad in [
+        Config {
+            image: LinearBgra8 {
+                byte_pitch: 16,
+                ..cfg.image
+            },
+            ..cfg
+        },
+        Config {
+            image: LinearBgra8 {
+                byte_len: 127,
+                ..cfg.image
+            },
+            ..cfg
+        },
+        Config {
+            image: LinearBgra8 {
+                gpu_va: cfg.resident_gpu,
+                ..cfg.image
+            },
+            ..cfg
+        },
+        Config {
+            clear_rgba_bits: [0, 0, 0, 0x7fc00000],
+            ..cfg
+        },
+        Config {
+            resident_gpu: cfg.resident_gpu + 1,
+            ..cfg
+        },
+        Config {
+            usc_base: cfg.usc_base + (1 << 32),
+            ..cfg
+        },
+    ] {
+        assert!(rebind_target(&mut out, bad).is_err());
+        assert_eq!(out, before);
+    }
+    assert_eq!(
+        rebind_target(&mut out[..RESIDENT_SIZE - 1], cfg),
+        Err(Error::BufferTooSmall)
+    );
+    assert_eq!(out, before);
+}
+
+#[test]
 fn short_outputs_and_bad_pipeline_addresses_preserve_all_bytes() {
     let mut out = [0xa5; 64];
     assert_eq!(

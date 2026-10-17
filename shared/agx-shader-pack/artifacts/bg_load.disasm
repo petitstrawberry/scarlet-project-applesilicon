@@ -1,0 +1,6 @@
+   0: 72001004               mov      r0l, thread_in_grid_x
+   4: 72021104               mov      r0h, thread_in_grid_y
+   8: 7101400000e20f00       smpi     r0_r1_r2_r3, ts0, ss0, ^r0l, 0, 2d, xyzw, auto_lod, a
+  10: 3800                   wait     a
+  12: 09010004f0fc0003       st_tile  r0_r1_r2_r3, 0, 255, 0, u8norm, xyzw
+  1a: 8800                   stop

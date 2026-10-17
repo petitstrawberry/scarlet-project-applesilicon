@@ -1,5 +1,6 @@
 pub struct Options {
     pub clear: bool,
+    pub sweep: bool,
     pub device: String,
     pub directory: String,
 }
@@ -7,6 +8,7 @@ impl Options {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut result = Self {
             clear: false,
+            sweep: false,
             device: "/dev/gpu0".into(),
             directory: "/lib/sgfx".into(),
         };
@@ -14,8 +16,12 @@ impl Options {
         for arg in args {
             if arg == "--clear" && !result.clear {
                 result.clear = true;
+            } else if arg == "--sweep" && !result.sweep {
+                result.sweep = true;
             } else if arg.starts_with('-') || positional == 2 {
-                return Err("usage: sgfx-agx-smoke [--clear] [/dev/gpu0] [/lib/sgfx]".into());
+                return Err(
+                    "usage: sgfx-agx-smoke [--clear] [--sweep] [/dev/gpu0] [/lib/sgfx]".into(),
+                );
             } else {
                 match positional {
                     0 => result.device = arg,
@@ -37,6 +43,7 @@ mod tests {
     fn transfer_stays_default_and_clear_is_explicit() {
         let default = parse(&[]).unwrap();
         assert!(!default.clear);
+        assert!(!default.sweep);
         assert_eq!(default.device, "/dev/gpu0");
         assert_eq!(default.directory, "/lib/sgfx");
         let custom = parse(&["/dev/gpu1", "--clear", "/custom"]).unwrap();
@@ -46,5 +53,12 @@ mod tests {
         assert!(parse(&["--clear", "--clear"]).is_err());
         assert!(parse(&["--fake"]).is_err());
         assert!(parse(&["a", "b", "c"]).is_err());
+    }
+    #[test]
+    fn sweep_is_explicit_and_can_combine_with_clear() {
+        assert!(parse(&["--sweep"]).unwrap().sweep);
+        let both = parse(&["--clear", "--sweep"]).unwrap();
+        assert!(both.sweep && both.clear);
+        assert!(parse(&["--sweep", "--sweep"]).is_err());
     }
 }

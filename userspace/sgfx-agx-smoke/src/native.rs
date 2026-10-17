@@ -7,9 +7,9 @@ use sgfx_core::ir;
 use std::ptr;
 
 type Result<T> = std::result::Result<T, String>;
-struct Owned<'a> {
-    api: &'a abi::BackendApi,
-    raw: abi::Object,
+pub(crate) struct Owned<'a> {
+    pub(crate) api: &'a abi::BackendApi,
+    pub(crate) raw: abi::Object,
     drop: unsafe extern "C" fn(abi::Object),
 }
 impl Drop for Owned<'_> {
@@ -19,7 +19,7 @@ impl Drop for Owned<'_> {
         unsafe { (self.drop)(self.raw) };
     }
 }
-fn status(code: i32, operation: &str) -> Result<()> {
+pub(crate) fn status(code: i32, operation: &str) -> Result<()> {
     if code == abi::OK {
         Ok(())
     } else {
@@ -38,7 +38,10 @@ fn object<'a>(
     status(code, operation)?;
     owned.ok_or_else(|| format!("{operation}: success returned a null object"))
 }
-fn submit<'a>(session: &Owned<'a>, commands: &ir::CommandBuffer<'_, '_>) -> Result<Owned<'a>> {
+pub(crate) fn submit<'a>(
+    session: &Owned<'a>,
+    commands: &ir::CommandBuffer<'_, '_>,
+) -> Result<Owned<'a>> {
     let recording = commands
         .abi_batch()
         .ok_or("recording is not canonical SGFX ABI")?;
@@ -185,6 +188,15 @@ fn require_gpu_clear(path: &str) -> Result<()> {
     Ok(())
 }
 fn inspect_image(session: &Owned<'_>, slot: u32) -> Result<()> {
+    inspect_extent_image(session, slot, WIDTH, HEIGHT).map(|_| ())
+}
+
+pub(crate) fn inspect_extent_image(
+    session: &Owned<'_>,
+    slot: u32,
+    width: u32,
+    height: u32,
+) -> Result<u64> {
     let mut info = abi::ImageInfo {
         handle: -1,
         ..Default::default()
@@ -199,7 +211,7 @@ fn inspect_image(session: &Owned<'_>, slot: u32) -> Result<()> {
         None
     };
     status(code, "native image export")?;
-    if info.width != WIDTH || info.height != HEIGHT || info.reserved != 0 {
+    if info.width != width || info.height != height || info.reserved != 0 {
         return Err("exported image metadata mismatch".into());
     }
     let image = gpu_raw::GpuImage::from_handle(handle.ok_or("missing exported image handle")?)
@@ -212,8 +224,8 @@ fn inspect_image(session: &Owned<'_>, slot: u32) -> Result<()> {
         .map_err(|e| format!("native layout query: {e:?}"))?;
     if native.abi_version != gpu_raw::GPU_ABI_VERSION
         || native.result != gpu_raw::GPU_RESULT_SUCCESS
-        || native.width != WIDTH
-        || native.height != HEIGHT
+        || native.width != width
+        || native.height != height
         || native.format != gpu_raw::GPU_IMAGE_FORMAT_BGRA8_UNORM
         || native.command_resource_token == 0
         || layout.abi_version != gpu_raw::GPU_ABI_VERSION
@@ -222,7 +234,7 @@ fn inspect_image(session: &Owned<'_>, slot: u32) -> Result<()> {
         || layout.alignment != 16384
         || layout.plane_count != 1
         || layout.reserved != 0
-        || layout.planes[0].row_pitch != (WIDTH * 4 + 63) & !63
+        || layout.planes[0].row_pitch != (width * 4 + 63) & !63
         || layout.total_size > native.allocation_size
     {
         return Err("exported native image/layout contract mismatch".into());
@@ -232,13 +244,13 @@ fn inspect_image(session: &Owned<'_>, slot: u32) -> Result<()> {
         info.handle, layout.planes[0].row_pitch, native.allocation_size
     ));
     // gpu_raw::GpuImage closes the transferred duplicate here.
-    Ok(())
+    Ok(native.command_resource_token)
 }
 
 pub fn run() -> Result<()> {
     let options = crate::options::Options::parse(std::env::args().skip(1))?;
     let path = options.device.as_str();
-    if options.clear {
+    if options.clear || options.sweep {
         require_gpu_clear(path)?;
     }
     let manifest = discover(
@@ -266,7 +278,7 @@ pub fn run() -> Result<()> {
     let context = object(api, "context create", api.drop_context, |out| unsafe {
         (api.create_context)(device.raw, out)
     })?;
-    let scene = if options.clear {
+    let scene = if options.clear || options.sweep {
         Scene::new_clear()
     } else {
         Scene::new()
@@ -319,7 +331,7 @@ pub fn run() -> Result<()> {
     readback(&session, slot, &mut output, true, (0, 0, WIDTH, HEIGHT))?;
     readback(&session, slot, &mut output, true, READ_RECT)?;
     log(format_args!("SGFX_AGX_SMOKE_PATCH_AND_STRIDE_OK\n"));
-    if options.clear {
+    if options.clear || options.sweep {
         for (job, bgra) in CLEAR_COLORS.into_iter().enumerate() {
             // Re-upload nonuniform old pixels before EACH real clear job, so
             // neither a previous clear nor untouched allocation can pass.
@@ -351,6 +363,9 @@ pub fn run() -> Result<()> {
             WIDTH,
             HEIGHT
         ));
+    }
+    if options.sweep {
+        retained_receipt = crate::sweep::run(&session, &scene.table)?;
     }
     scene
         .table

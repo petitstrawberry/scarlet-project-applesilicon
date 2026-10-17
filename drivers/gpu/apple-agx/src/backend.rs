@@ -180,6 +180,39 @@ impl Backend {
         Ok(())
     }
 
+    /// Reject accepted work that failed preparation before any GPU command was
+    /// published. Release its backing and capacity without losing the device.
+    /// Call without firmware, attachment or backend locks: failure notification
+    /// and destruction of retained resources may invoke external code.
+    ///
+    /// # Safety
+    /// No GPU/FW command referencing this request has been published, and no
+    /// GPU/FW access to its resources can occur. All installed mappings must
+    /// have been removed and their TLB entries retired, with required cache
+    /// maintenance finished. A timeout or ring consumption is not this proof.
+    pub unsafe fn reject_unstarted_clear(
+        &self,
+        mut pending: PendingClear,
+        reason: GpuCompletionFailure,
+    ) -> Result<(), &'static str> {
+        if !core::ptr::eq(self, pending.backend.as_ref()) {
+            let backend = Arc::clone(&pending.backend);
+            backend.fail_clear(pending, GpuCompletionFailure::Execution);
+            return Err("apple-agx: foreign unstarted clear rejection");
+        }
+        if !self.matches_owned_gpu(pending.lease) {
+            self.fail_clear(pending, GpuCompletionFailure::DeviceLost);
+            return Err("apple-agx: unstarted clear rejection lease mismatch");
+        }
+        if let Some(submission) = pending.submission.take() {
+            // Keep the global lease until notification and physical owner
+            // destruction finish; neither operation runs under backend locks.
+            submission.retire_failed(reason);
+        }
+        self.release_owned_gpu(pending.lease);
+        Ok(())
+    }
+
     /// Failure is NOT quiescence. Signal outside locks, retain the entire
     /// GpuSubmission and global lease in the single bounded fault slot.
     pub fn fail_clear(&self, mut pending: PendingClear, reason: GpuCompletionFailure) {
@@ -584,7 +617,7 @@ struct ImageData {
 /// One accepted clear/checkpoint. Metadata Arcs are NOT backing owners: the
 /// GpuSubmission retains the generic physical owners independently of handles.
 /// Accessors borrow resident metadata and never clone/copy image contents.
-#[must_use = "retire through complete_clear, or retain through fail_clear"]
+#[must_use = "retire through complete_clear/reject_unstarted_clear, or retain through fail_clear"]
 pub struct PendingClear {
     backend: Arc<Backend>,
     command: Option<ClearCommand>,

@@ -92,6 +92,44 @@ Each successful job prints `SGFX_AGX_SMOKE_CLEAR_JOB_OK`; both must pass before
 existing cleanup check and final `SGFX_AGX_SMOKE_PASS` marker. Default transfer
 mode retains its existing checks and markers.
 
+An optional size sweep keeps the **same context, session and resource table**
+through the baseline clear test and three new image targets:
+
+```sh
+/bin/sgfx-agx-smoke --sweep /dev/gpu0 /lib/sgfx
+```
+
+`--sweep` includes the existing two-color 73×67 clear baseline; specifying
+`--clear --sweep` has the same effect. It uses the same strict native
+GPU_CLEAR_JOB/QUEUE/dialect gate and real SGFX loader. The subsequent targets
+are 129×97, 2049×33, then 31×19, with native pitches 576, 8256, and 128 bytes.
+These exercise pitch/target rebinding, larger tilemap/TPC arena requirements,
+and reuse after growth. Kernel diagnostics establish whether capacity growth
+and GPU VA remapping actually occurred; the smoke itself checks the resulting
+image content and native metadata, without reading internal GPU addresses.
+
+Each new target is added through the official resource snapshot and
+`sync_resources` before it is referenced. Export/query forces native allocation
+while the previous target remains live, and their resource identities must
+differ. The old sweep target is then retired through another snapshot. The
+third target reuses a previously retired resource-table slot at a new generation.
+The original 73×67 target stays live until final cleanup.
+
+Each sweep target receives two asymmetric clear colors. Before **each** job,
+a nonuniform image is uploaded through canonical SGFX IR and fully verified.
+A separate canonical full-image Clear/Store pass must complete before its
+full readback is compared. Every pixel, 17 bytes of destination row padding,
+32 prefix guard bytes and 32 allocation tail guard bytes are checked. Input
+stride is `width*4+11`; output stride is `width*4+17`. Per-target input/output
+allocations are cold test data, with no staging copy or full expected image.
+
+Sweep logs include `SGFX_AGX_SMOKE_SWEEP_TARGET` and six
+`SGFX_AGX_SMOKE_SWEEP_JOB_OK` lines, followed by
+`SGFX_AGX_SMOKE_SWEEP_PASS targets=3 jobs=6`. The complete run therefore has
+eight real clear jobs including the baseline; overall success still requires
+cleanup and the final `SGFX_AGX_SMOKE_PASS`. The final sweep receipt is retained
+through session/context/device destruction.
+
 Success prints `SGFX_AGX_SMOKE_PASS` and exits zero. Failures print
 `SGFX_AGX_SMOKE_FAIL: ...` and exit nonzero, including unsupported capabilities,
 partial submissions, failed waits, pixel mismatches or dynamic-loader errors.

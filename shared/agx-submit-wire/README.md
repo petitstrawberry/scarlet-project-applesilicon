@@ -3,7 +3,10 @@
 No allocator or dependencies. Encoders write directly into caller-owned resident
 storage. They do not compile shaders or advertise execution capabilities.
 Real shader-free CDM completion was verified on M1 firmware 13.5 on
-2026-10-17 (CPU stamp `0x100`). GPU color clear remains unverified.
+2026-10-17 (CPU stamp `0x100`). A real source-built Mesa clear subsequently
+passed all 73×67 BGRA8 pixels and padding after both graphics stamps completed;
+see the Apple driver's `HARDWARE.md`. The connected native SGFX clear queue
+subsequently passed eight jobs across four sizes, including arena growth.
 
 The `native` module contains the separately agreed Scarlet dialect identity:
 `scarlet-agx-g13g`, index 0, token `0x4147580000000001`, descriptor
@@ -138,5 +141,4 @@ cargo check --manifest-path shared/agx-submit-wire/Cargo.toml \
 Host tests include actual driver workqueue/job_compute modules, model coherent
 firmware writes, exercise stamp wrap, fault retention, full-ring rejection,
 one-shot rejection, compute/render bindings and independent m1n1 fixtures.
-They supplement the real CDM completion test; color clear still needs its
-own shader execution and pixel-readback evidence.
+They supplement the real CDM and boot-owned GPU color/readback tests.

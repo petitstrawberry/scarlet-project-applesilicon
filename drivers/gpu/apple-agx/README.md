@@ -1,4 +1,4 @@
-# M1 G13 native AGX bootstrap
+# M1 G13 native AGX driver
 
 The t8103 driver registers `/dev/gpu0`, boots the paired iBoot firmware,
 services RTKit/application rings, and exposes native buffer/image allocation
@@ -9,8 +9,11 @@ shader-free CDM termination in execution VM 1. Its CPU stamp reached `0x100`.
 The SGFX dynamic-loader transfer smoke also passed on that machine, including
 strided image upload, partial patch/readback and a 16 KiB-crossing buffer write.
 See [HARDWARE.md](HARDWARE.md) for the exact commands and evidence.
-GPU color rendering, Draw and presentation remain disabled pending execution
-and pixel verification. A successful firmware handshake alone is insufficient.
+A boot-owned real GPU clear also passed: all 73×67 magenta pixels, row padding
+and allocation-tail bytes matched after both vertex/fragment stamps completed.
+The SGFX clear executor passed eight real jobs across four image sizes,
+including arena growth, target remapping and a smaller target after growth.
+Draw and presentation remain disabled. A firmware handshake alone is insufficient.
 
 `FirmwareResources::from_device` accepts only `apple,agx-t8103` and normalized
 firmware compatibility 12.3 or 13.5. It resolves named phandles specifically
@@ -60,8 +63,8 @@ retain the complete Bootstrap owner after startup is attempted, including
 failure paths, until GPU and firmware quiescence is established. Ordinary
 failed-probe cleanup cannot drop it. ASC CPU-stop alone does not prove GPU
 quiescence. The persistent runtime owns these resources across every failure path.
-The bounded native clear queue remains disabled until the hardware executor
-and its resource retirement are connected and verified. Source-built Mesa
+The native clear queue has capacity one and retains an owned submission through
+event-notified public stamps and verified image unmap/TLB retirement. Source-built Mesa
 internal shaders live in `shared/agx-shader-pack`; no CPU renderer supplies
 GPU output.
 
@@ -70,10 +73,11 @@ arena tests, plus an actual AArch64 kernel-library build and a Scarlet userspace
 target check. See `shared/agx-firmware/README.md`, `ATTRIBUTION.md`, and the
 userspace sidecar README for immutable source references and their tests.
 
-Validation on 2026-10-17: 69 host tests passed (UAT 9, firmware 21, reservation/
-arena 5, native response/layout helpers 28, RTKit granule/address/deadline 6).
+Final checks on 2026-10-17 include 36 driver host tests, 13 UAT tests,
+12 shader-pack tests and seven smoke-fixture tests. Wire regression tests
+also cover G13 clear control values and independent m1n1 sequence fixtures.
 The native AArch64 library built with the project's custom target and
 `scarlet/network`, and the Apple BSP built through `cargo scarlet build`.
 The userspace sidecar passed both check and build for `aarch64-unknown-scarlet`.
-Host and native kernel-library Clippy passed with warnings denied.
+Native driver Clippy passed with warnings denied.
 These host/build checks supplement the hardware results recorded above.

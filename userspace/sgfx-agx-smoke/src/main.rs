@@ -6,6 +6,8 @@ mod native;
 mod options;
 #[cfg(any(target_os = "scarlet", test))]
 mod scene;
+#[cfg(any(target_os = "scarlet", test))]
+mod sweep;
 
 #[cfg(target_os = "scarlet")]
 fn log(args: std::fmt::Arguments<'_>) {

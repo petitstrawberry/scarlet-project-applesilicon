@@ -1,9 +1,10 @@
 //! Native resource and transfer transport for the AGX SGFX plugin.
 //!
 //! Discovery and resource allocation do not establish rendering, presentation,
-//! or asynchronous execution support. The native module negotiates the exact
-//! AGX resource dialect, attaches real capabilities and performs synchronous
-//! transfers. It exports no plugin table and accepts no opaque GPU commands.
+//! or asynchronous SGFX execution support. The native module negotiates the exact
+//! AGX resource/clear dialect, attaches real capabilities and performs transfers.
+//! Bounded clear uses owned async kernel work and waits on completion. This crate
+//! exports no plugin table and accepts no arbitrary GPU command stream.
 //! Native calls and owning handles exist only on Scarlet. Host builds expose
 //! device-response validation and syscall-free AIL BGRA8 layout/transfers.
 #![no_std]

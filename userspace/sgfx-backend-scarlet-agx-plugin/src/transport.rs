@@ -66,9 +66,7 @@ mod native {
             let device = agx::Device::open(path, BACKEND_ID).map_err(error)?;
             // Context creation performs the exact dialect admission. Probe it
             // before advertising any SGFX capability on the opened device.
-            let context = device
-                .create_context(&agx::TRANSFER_DIALECT_INFO)
-                .map_err(error)?;
+            let context = device.create_supported_context().map_err(error)?;
             let caps = if context.supports_image_upload() {
                 abi::IMAGE_UPLOAD
             } else {
@@ -81,10 +79,7 @@ mod native {
             Ok((Self(Rc::new(device)), caps))
         }
         pub(crate) fn context(&self) -> Result<Rc<Native>, i32> {
-            let context = self
-                .0
-                .create_context(&agx::TRANSFER_DIALECT_INFO)
-                .map_err(error)?;
+            let context = self.0.create_supported_context().map_err(error)?;
             Ok(Rc::new(Native {
                 device: self.0.clone(),
                 context: Rc::new(context),
@@ -100,6 +95,9 @@ mod native {
         }
         fn supports_readback(&self) -> bool {
             self.context.supports_image_readback()
+        }
+        fn supports_clear(&self) -> bool {
+            self.context.supports_gpu_clear()
         }
         fn allocate_image(&self, desc: ir::TextureDesc) -> Result<Image, i32> {
             let image = self
@@ -136,6 +134,13 @@ mod native {
         fn write(&self, buffer: &mut Buffer, offset: u64, bytes: &[u8]) -> Result<(), i32> {
             self.context
                 .write_buffer(&buffer.buffer, offset, bytes)
+                .map_err(error)
+        }
+        fn clear(&self, image: &mut Image, rgba: [f32; 4]) -> Result<(), i32> {
+            let rect = ir::PixelRect::new(0, 0, image.image.width(), image.image.height())
+                .map_err(crate::boundary::ir_error)?;
+            self.context
+                .clear_bgra(&image.image, rect, rgba)
                 .map_err(error)
         }
         fn image_info(&self, image: &Image) -> Result<abi::ImageInfo, i32> {
@@ -208,6 +213,9 @@ mod host {
         fn supports_readback(&self) -> bool {
             false
         }
+        fn supports_clear(&self) -> bool {
+            false
+        }
         fn allocate_image(&self, _: ir::TextureDesc) -> Result<(), i32> {
             Err(abi::UNSUPPORTED)
         }
@@ -218,6 +226,9 @@ mod host {
             Err(abi::UNSUPPORTED)
         }
         fn write(&self, _: &mut (), _: u64, _: &[u8]) -> Result<(), i32> {
+            Err(abi::UNSUPPORTED)
+        }
+        fn clear(&self, _: &mut (), _: [f32; 4]) -> Result<(), i32> {
             Err(abi::UNSUPPORTED)
         }
         fn image_info(&self, _: &()) -> Result<abi::ImageInfo, i32> {

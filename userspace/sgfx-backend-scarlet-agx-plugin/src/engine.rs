@@ -1,4 +1,5 @@
 use crate::boundary::ir_error;
+use agx_submit_wire::native::MAX_CLEAR_DIMENSION;
 use sgfx_backend_abi as abi;
 use sgfx_core::ir;
 
@@ -12,10 +13,12 @@ pub(crate) trait Transport {
     type Import;
     fn supports_upload(&self) -> bool;
     fn supports_readback(&self) -> bool;
+    fn supports_clear(&self) -> bool;
     fn allocate_image(&self, desc: ir::TextureDesc) -> Result<Self::Image, i32>;
     fn allocate_buffer(&self, desc: ir::BufferDesc) -> Result<Self::Buffer, i32>;
     fn upload(&self, image: &mut Self::Image, write: ir::TextureWrite<'_>) -> Result<(), i32>;
     fn write(&self, buffer: &mut Self::Buffer, offset: u64, bytes: &[u8]) -> Result<(), i32>;
+    fn clear(&self, image: &mut Self::Image, rgba: [f32; 4]) -> Result<(), i32>;
     fn image_info(&self, image: &Self::Image) -> Result<abi::ImageInfo, i32>;
     fn readback(
         &self,
@@ -63,6 +66,35 @@ fn texture_supported(desc: ir::TextureDesc) -> Result<(), i32> {
         return Err(abi::UNSUPPORTED);
     }
     Ok(())
+}
+
+fn clear_pass(table: &ir::ResourceTable, pass: ir::RenderPassDesc<'_>) -> Result<[f32; 4], i32> {
+    if pass.depth_attachment().is_some() || pass.color_attachments().count() != 1 {
+        return Err(abi::UNSUPPORTED);
+    }
+    let desc = table.texture(pass.target()).map_err(ir_error)?;
+    texture_supported(desc)?;
+    if !desc.usage().contains(ir::TextureUsage::RENDER_ATTACHMENT) {
+        return Err(abi::INVALID);
+    }
+    let area = pass.area();
+    if area.x() != 0
+        || area.y() != 0
+        || area.width() != desc.extent().width()
+        || area.height() != desc.extent().height()
+        || area.width() > MAX_CLEAR_DIMENSION
+        || area.height() > MAX_CLEAR_DIMENSION
+        || pass.store() != ir::StoreOp::Store
+    {
+        return Err(abi::UNSUPPORTED);
+    }
+    match pass.load() {
+        ir::LoadOp::Clear(color) if color.components().iter().all(|value| value.is_finite()) => {
+            Ok(color.components())
+        }
+        ir::LoadOp::Clear(_) => Err(abi::INVALID),
+        _ => Err(abi::UNSUPPORTED),
+    }
 }
 
 pub(crate) fn validate_pixels(
@@ -273,9 +305,29 @@ impl<T: Transport> Engine<T> {
             let commands = unsafe { ir::CommandBuffer::from_abi(&self.table, self.source, batch) }
                 .map_err(ir_error)?;
             let mut reader = commands.command_reader();
+            let mut pass_open = false;
             while let Some(command) = reader.next_command().map_err(ir_error)? {
                 match command {
+                    ir::Command::BeginRenderPass(pass) => {
+                        if pass_open {
+                            return Err(abi::INVALID);
+                        }
+                        if !self.transport.supports_clear() {
+                            return Err(abi::UNSUPPORTED);
+                        }
+                        clear_pass(&self.table, *pass)?;
+                        pass_open = true;
+                    }
+                    ir::Command::EndRenderPass => {
+                        if !pass_open {
+                            return Err(abi::INVALID);
+                        }
+                        pass_open = false;
+                    }
                     ir::Command::WriteTexture { texture, write } => {
+                        if pass_open {
+                            return Err(abi::INVALID);
+                        }
                         if !self.transport.supports_upload() {
                             return Err(abi::UNSUPPORTED);
                         }
@@ -299,6 +351,9 @@ impl<T: Transport> Engine<T> {
                         offset,
                         data,
                     } => {
+                        if pass_open {
+                            return Err(abi::INVALID);
+                        }
                         let desc = self.table.buffer(*buffer).map_err(ir_error)?;
                         if !desc.usage().contains(ir::BufferUsage::COPY_DST)
                             || data.is_empty()
@@ -310,19 +365,27 @@ impl<T: Transport> Engine<T> {
                             return Err(abi::INVALID);
                         }
                     }
-                    // Rendering is routed here only once the native AGX job
-                    // encoder exists; there is no software rendering path.
+                    // A clear-only native job does not establish support for
+                    // pipelines, draws, partial render areas or shader programs.
                     _ => return Err(abi::UNSUPPORTED),
                 }
+            }
+            if pass_open {
+                return Err(abi::INVALID);
             }
             // Prepare the complete resource set before any upload. This pass
             // borrows just the table field, leaving the independent caches mutable.
             let mut reader = commands.command_reader();
             while let Some(command) = reader.next_command().map_err(ir_error)? {
                 match command {
-                    ir::Command::WriteTexture { texture, .. } => {
+                    ir::Command::WriteTexture { .. } | ir::Command::BeginRenderPass(_) => {
+                        let texture = match command {
+                            ir::Command::WriteTexture { texture, .. } => *texture,
+                            ir::Command::BeginRenderPass(pass) => pass.target(),
+                            _ => return Err(abi::INVALID),
+                        };
                         let id = texture.id();
-                        let desc = self.table.texture(*texture).map_err(ir_error)?;
+                        let desc = self.table.texture(texture).map_err(ir_error)?;
                         if !self.textures.iter().any(|r| r.id == id) {
                             self.textures
                                 .try_reserve(1)
@@ -335,6 +398,7 @@ impl<T: Transport> Engine<T> {
                             });
                         }
                     }
+                    ir::Command::EndRenderPass => {}
                     ir::Command::WriteBuffer { buffer, .. } => {
                         let id = buffer.id();
                         let desc = self.table.buffer(*buffer).map_err(ir_error)?;
@@ -351,10 +415,19 @@ impl<T: Transport> Engine<T> {
             }
             let mut reader = commands.command_reader();
             while let Some(command) = reader.next_command().map_err(ir_error)? {
-                // A native call can modify a prefix before reporting failure.
-                // Treat that first call as possibly changed, never as rejected.
-                changed = true;
                 match command {
+                    ir::Command::BeginRenderPass(pass) => {
+                        let rgba = clear_pass(&self.table, *pass)?;
+                        let image = &mut self
+                            .textures
+                            .iter_mut()
+                            .find(|r| r.id == pass.target().id())
+                            .ok_or(abi::INVALID)?
+                            .image;
+                        changed = true;
+                        self.transport.clear(image, rgba)?;
+                    }
+                    ir::Command::EndRenderPass => {}
                     ir::Command::WriteTexture { texture, write } => {
                         let image = &mut self
                             .textures
@@ -362,6 +435,9 @@ impl<T: Transport> Engine<T> {
                             .find(|r| r.id == texture.id())
                             .ok_or(abi::INVALID)?
                             .image;
+                        // A native call can modify a prefix before reporting
+                        // failure, including on its first invocation.
+                        changed = true;
                         self.transport.upload(image, *write)?;
                     }
                     ir::Command::WriteBuffer {
@@ -375,6 +451,7 @@ impl<T: Transport> Engine<T> {
                             .find(|r| r.id == buffer.id())
                             .ok_or(abi::INVALID)?
                             .buffer;
+                        changed = true;
                         self.transport.write(buffer, *offset, data)?;
                     }
                     _ => return Err(abi::UNSUPPORTED),

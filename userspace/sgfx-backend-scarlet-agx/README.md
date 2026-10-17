@@ -174,3 +174,53 @@ pure functions for dialect, layout, coordinate, strided-span and buffer-range
 admission. Its host unit tests execute the native policy without issuing any
 Scarlet syscall or defining a second copy of the checks. The native wire types
 and calls themselves are compiled against the Scarlet target.
+
+## Bounded native GPU-clear transport
+
+`Device::create_supported_context()` (also `create_native_context()`) negotiates
+the actual descriptor and admits only the known feature sets one and three.
+The original `create_context(expected)` still checks the caller's exact bytes.
+The shared `agx-submit-wire::native` module defines both negotiation and command
+encoding, so this library does not invent a second wire layout.
+
+`Context::supports_gpu_clear()` (also `supports_clear()`) requires the real
+GPU-clear descriptor feature, generic native QUEUE support and a validated
+async queue whose reported command limit is exactly 64 and pending capacity
+is exactly one. The official `GPU_QUEUE_QUERY_ASYNC` response is required;
+legacy queue support alone never admits clear. Queue creation and metadata
+queries run once when admitting the context. A transfer-only kernel creates no
+queue and retains the previous image upload/readback behavior.
+
+`Context::clear_bgra(&image, full_image_rect, rgba)` uses the already attached
+image token and one stack-resident 64-byte packet. It sends the official generic
+`GpuQueueSubmitAsync` request and validates all response fields. The kernel must
+resolve that token in the submitting context, validate immutable BGRA8 extent,
+TRANSFER_DST usage and backing, reserve GPU access, publish the real job and
+retain an owned `GpuSubmission` through an independently driven worker. That
+submission owns the physical backing, including across faults and timeouts;
+metadata references alone are insufficient. The command
+accepts no GPU VA, firmware pointers, shader bytes or indirect payloads.
+
+Acceptance transfers the completion authority independently of the admission
+result; handle zero is valid. The library adopts it before validating other
+response fields, then queries the official `GpuCompletionInfo` and polls the
+read-only handle without driving the kernel queue. The caller blocks until
+terminal observation. Only COMPLETE with no failure returns success. FAILED
+does not certify GPU quiescence. Failed admission with acceptance, malformed
+responses and observation errors never imply cancellation or safe replay.
+Dropping a completion, queue or context does not release the worker's retained
+physical owners. There is no fallback to legacy synchronous queue submission.
+
+The initial operation accepts only the complete image, with dimensions up to
+16384. All finite RGBA f32 component bits are preserved, including finite values
+outside [0,1]; format conversion/clamping belongs to the kernel GPU encoder.
+There is no userspace pixel conversion, image copy, CPU clear loop or staging
+allocation. The pinned generic kernel queue transport still copies the bounded
+64-byte command into owned command storage; this is not a claim of zero kernel
+allocation. Queue result errors do not guarantee rollback.
+
+This narrow operation does not establish arbitrary draw, presentation, depth
+or programmable-graphics support. The SGFX plugin keeps the broad RENDERING
+and ASYNC capabilities clear because its clear API waits synchronously.
+Kernel queue/feature advertisement remains gated
+on its actual connected and verified hardware executor.

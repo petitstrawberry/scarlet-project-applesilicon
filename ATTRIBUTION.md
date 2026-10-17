@@ -20,6 +20,11 @@ The mappings below were reviewed against these immutable upstream revisions:
 - m1n1: `a35e52dba52b1fd0b54dcfec316063362816bdcf`
 - Asahi U-Boot: `8aa706b2daa49b64102e44067d8514de8a26dc42`
 
+The M1 AGX work additionally uses Asahi Linux
+`94fb23346d522edf53722357c426a3e58030beea`, m1n1
+`e132477af421247dbdad654e527ff230c0abfb71`, and Mesa
+`335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb`.
+
 These are provenance-review checkpoints, not claims that every local line was
 derived from those exact revisions.
 
@@ -46,6 +51,7 @@ derived from those exact revisions.
 | AFK | Asahi Linux `drivers/gpu/drm/apple/afk.c` | GPL-2.0-only OR MIT; `Copyright 2022 Sven Peter <sven@svenpeter.dev>` |
 | EPIC | Asahi Linux `drivers/gpu/drm/apple/systemep.c`, `drivers/gpu/drm/apple/epic/dpavservep.c` | GPL-2.0-only OR MIT; retain the source-specific notices in those files when reusing substantial code |
 | DCP, external display, and DisplayPort audio | Asahi Linux `drivers/gpu/drm/apple/dcp.c`, `audio.c`, `av.c`, `dptxep.c`, `ibootep.c`, `parser.c` | GPL-2.0-only OR MIT; retain the source-specific notices in those files when reusing substantial code |
+| M1 AGX UAT, firmware bootstrap and resident records (`shared/agx-{uat,firmware}`, `drivers/gpu/apple-agx`) | Asahi Linux `drivers/gpu/drm/asahi/{pgtable,mmu,mem,driver,gpu,initdata}.rs`, `fw/{initdata,channels}.rs`, `hw/t8103.rs` at the AGX checkpoint above | GPL-2.0-only OR MIT; local implementation chooses GPL-2.0-only. The firmware itself is not redistributed. |
 
 ## m1n1 references
 
@@ -60,9 +66,20 @@ m1n1 is MIT licensed and carries the repository-level notice
 - AFK and EPIC: `src/afk.c`, `proxyclient/m1n1/fw/afk/epic.py`
 - DCP: `src/dcp.c`, `proxyclient/m1n1/fw/dcp/manager.py`
 - AVD: `proxyclient/m1n1/fw/avd/decoder.py`
+- AGX: `src/kboot_gpu.c`, `rust/src/gpu/{initdata,raw}.rs`,
+  `proxyclient/m1n1/hw/uat.py`, `proxyclient/m1n1/fw/agx/{handoff,initdata}.py`
 
 The vendored m1n1 submodule includes its complete `LICENSE` and
 `3rdparty_licenses/` directory. Those notices apply to the submodule itself.
+
+## Mesa AIL references
+
+`userspace/sgfx-backend-scarlet-agx/src/layout.rs` specializes the uncompressed
+BGRA8 geometry and Morton walk from Mesa `src/asahi/layout/{layout.c,layout.h,tiling.cc}`
+at the AGX checkpoint. That file retains its MIT SPDX identifier and the
+Alyssa Rosenzweig / Collabora copyright notices. The complete MIT notice is
+included in `userspace/sgfx-backend-scarlet-agx/LICENSE-MESA`. This helper does
+not establish a kernel image modifier, rendering support, or a display format.
 
 ## U-Boot
 

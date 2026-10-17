@@ -34,6 +34,7 @@ pub enum Error {
     NotPrepared,
     AlreadyMapped,
     NotMapped,
+    ProtectionMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +329,96 @@ impl Root {
             }
         }
         Ok(length)
+    }
+
+    /// Validate the exact physical owner and protection of every live leaf.
+    ///
+    /// Includes the complete descriptor (PA, permissions, attributes, AF and
+    /// user nG). A wrong physical tail or any unexpected descriptor bit returns
+    /// `ProtectionMismatch`; no bits are silently masked to accept a match.
+    /// This neither allocates nor writes tables/dirty metadata. Hold the same
+    /// UAT writer exclusion through the subsequent unmap; success does not
+    /// establish GPU completion, a cache/TLB barrier, or an ownership lease.
+    pub fn validate_mapping(
+        &self,
+        store: &impl TableStore,
+        start: u64,
+        spans: &[PhysicalSpan],
+        protection: Protection,
+    ) -> Result<u64, Error> {
+        let mut length = 0u64;
+        for span in spans {
+            span.validate()?;
+            length = length.checked_add(span.length).ok_or(Error::Overflow)?;
+        }
+        let offset = self.half.range(start, length)?;
+        let non_global = if self.half == Half::User { 1 << 11 } else { 0 };
+        let mut cursor = offset;
+        for span in spans {
+            let mut address = span.address;
+            let end = address + span.length;
+            while address < end {
+                let (table, index) = self.leaf(store, cursor)?;
+                let entry = store.table(table).ok_or(Error::CorruptTable)?.entry(index);
+                if entry & TYPE_MASK != 3 {
+                    return Err(Error::NotMapped);
+                }
+                if entry != protection.pte(address)? | non_global {
+                    return Err(Error::ProtectionMismatch);
+                }
+                cursor += PAGE_SIZE;
+                address += PAGE_SIZE;
+            }
+        }
+        Ok(length)
+    }
+
+    /// Replace permissions/cache attributes in place, preserving every PA and
+    /// the complete mapping. Every old descriptor must match `expected` before
+    /// any entry changes. No allocation, payload copy or temporary unmapped
+    /// interval is introduced. Caller owns cache/TLB publication and excludes
+    /// concurrent accesses throughout the hardware-required transition.
+    pub fn reprotect(
+        &mut self,
+        store: &mut impl TableStore,
+        start: u64,
+        length: u64,
+        expected: Protection,
+        replacement: Protection,
+    ) -> Result<(), Error> {
+        let offset = self.half.range(start, length)?;
+        let non_global = if self.half == Half::User { 1 << 11 } else { 0 };
+        for cursor in (offset..offset + length).step_by(PAGE_SIZE as usize) {
+            let (table, index) = self.leaf(store, cursor)?;
+            let entry = store.table(table).ok_or(Error::CorruptTable)?.entry(index);
+            if entry & TYPE_MASK != 3 {
+                return Err(Error::NotMapped);
+            }
+            let physical = entry & PHYSICAL_MASK;
+            if entry != expected.pte(physical)? | non_global {
+                return Err(Error::ProtectionMismatch);
+            }
+        }
+        for cursor in (offset..offset + length).step_by(PAGE_SIZE as usize) {
+            let (table, index) = self
+                .leaf(store, cursor)
+                .expect("preflight table remains resident");
+            let entry = store
+                .table(table)
+                .expect("preflight table remains resident")
+                .entry(index);
+            let updated = replacement
+                .pte(entry & PHYSICAL_MASK)
+                .expect("preflight physical address remains valid")
+                | non_global;
+            store
+                .table(table)
+                .expect("preflight table remains resident")
+                .entries[index]
+                .store(updated, Ordering::Release);
+            store.mark_dirty(table);
+        }
+        Ok(())
     }
 
     /// Remove leaves without freeing or recycling any backing or table page.

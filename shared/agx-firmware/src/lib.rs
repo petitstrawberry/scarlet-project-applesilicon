@@ -16,6 +16,7 @@
 compile_error!("The resident AGX atomic wire layout requires a little-endian target");
 
 mod handoff;
+pub mod cache;
 pub mod initdata;
 mod message;
 pub mod wire;

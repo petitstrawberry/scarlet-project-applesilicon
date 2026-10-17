@@ -7,6 +7,9 @@ extern crate alloc;
 mod arena;
 pub mod reservation;
 
+#[cfg(any(target_os = "none", test))]
+pub mod retirement;
+
 #[cfg(target_os = "none")]
 pub mod tables;
 

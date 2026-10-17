@@ -211,6 +211,21 @@ responses and observation errors never imply cancellation or safe replay.
 Dropping a completion, queue or context does not release the worker's retained
 physical owners. There is no fallback to legacy synchronous queue submission.
 
+The command's image token is the context attachment token returned by
+`GPU_CONTEXT_ATTACH_IMAGE`, not `Image::token()` from the immutable resource
+query. A context-local sorted registry caches the actual attachment tokens for
+images and buffers. Each owning wrapper receives one checked, never-reused
+private lookup key on allocation/import. Neither backend resource IDs nor
+reusable native handle numbers identify registry entries. Separately imported
+duplicates have separate wrapper keys and native attachment references.
+Initial bind reserves metadata capacity before the control call; repeated bind checks that
+the returned token remains nonzero and stable and tracks matching detach
+references. Final detach removes the entry, so a later rebind may receive a
+different token. A clear performs only a binary lookup and allocates nothing.
+Unexpected token changes or uncertain attachment/detachment responses make the
+registry unusable instead of submitting a stale token. Context calls remain
+externally serialized, as required by the SGFX object ABI.
+
 The initial operation accepts only the complete image, with dimensions up to
 16384. All finite RGBA f32 component bits are preserved, including finite values
 outside [0,1]; format conversion/clamping belongs to the kernel GPU encoder.

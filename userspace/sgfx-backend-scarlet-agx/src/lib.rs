@@ -10,6 +10,11 @@
 #![no_std]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(any(target_os = "scarlet", test))]
+extern crate alloc;
+#[cfg(any(target_os = "scarlet", test))]
+mod attachments;
+
 pub use sgfx_core::ir::{Extent2D, PixelRect};
 
 pub mod layout;

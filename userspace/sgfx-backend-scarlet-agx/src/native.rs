@@ -1,5 +1,7 @@
 //! Native resource/transfer transport. No CPU renderer or implicit GPU coherency.
+use crate::attachments::{self, Kind, ResourceKey};
 use agx_submit_wire::native as wire;
+use core::cell::{RefCell, RefMut};
 use gpu_raw::{
     Gpu, GpuBufferInfo, GpuCreateBuffer, GpuCreateImage, GpuImageInfo, GpuImageLayout,
     GpuImagePlaneLayout, GpuQueryInfo, commands,
@@ -82,6 +84,19 @@ impl From<HandleError> for Error {
 impl From<ValidationError> for Error {
     fn from(value: ValidationError) -> Self {
         Self::Validation(value)
+    }
+}
+impl From<attachments::Error> for Error {
+    fn from(value: attachments::Error) -> Self {
+        match value {
+            attachments::Error::Allocation | attachments::Error::Overflow => {
+                Self::Native(HandleError::OutOfResources)
+            }
+            attachments::Error::Unbound => Self::Validation(ValidationError::NativeResult(
+                crate::NativeResult::InvalidState,
+            )),
+            _ => Self::InvalidMetadata("AGX context attachment registry"),
+        }
     }
 }
 impl From<PolicyError> for Error {
@@ -255,6 +270,7 @@ impl Device {
             None
         };
         Ok(Context {
+            attachments: RefCell::new(attachments::Registry::default()),
             queue,
             handle,
             support: current.admission.reported_execution_support(),
@@ -320,6 +336,7 @@ impl Device {
         validate_layout(&layout, info.allocation_size)?;
         validate_linear_bgra(&info, &layout)?;
         Ok(Image {
+            attachment_key: ResourceKey::new()?,
             handle,
             info,
             layout,
@@ -377,6 +394,7 @@ impl Device {
             ));
         }
         Ok(Buffer {
+            attachment_key: ResourceKey::new()?,
             handle,
             info,
             byte_len,
@@ -442,6 +460,7 @@ impl Device {
         validate_layout(&layout, info.allocation_size)?;
         validate_linear_bgra(&info, &layout)?;
         Ok(Image {
+            attachment_key: ResourceKey::new()?,
             handle,
             info,
             layout,
@@ -653,6 +672,7 @@ fn validate_layout(layout: &GpuImageLayout, allocation_size: u64) -> Result<(), 
 /// Owns a dialect-negotiated native context. The kernel context owns attachment
 /// references until explicit detachment or context destruction.
 pub struct Context {
+    attachments: RefCell<attachments::Registry>,
     // Queue child drops before its context handle. Both native owners are
     // resident across every synchronous call; no queue creation occurs on clear.
     queue: Option<NativeQueue>,
@@ -662,6 +682,17 @@ pub struct Context {
 }
 
 impl Context {
+    fn attachment_registry(&self) -> Result<RefMut<'_, attachments::Registry>, Error> {
+        self.attachments.try_borrow_mut().map_err(|_| {
+            Error::Validation(ValidationError::NativeResult(crate::NativeResult::Busy))
+        })
+    }
+    fn attachment_token(&self, kind: Kind, identity: ResourceKey) -> Result<u64, Error> {
+        let registry = self.attachments.try_borrow().map_err(|_| {
+            Error::Validation(ValidationError::NativeResult(crate::NativeResult::Busy))
+        })?;
+        Ok(registry.token(kind, identity)?)
+    }
     pub const fn supports_image_upload(&self) -> bool {
         self.features & 1 != 0 && self.support & gpu_raw::GPU_EXECUTION_SUPPORT_IMAGE_UPLOAD != 0
     }
@@ -691,7 +722,7 @@ impl Context {
             return Err(Error::Unsupported);
         }
         let command = wire::ClearCommand {
-            image_token: image.token(),
+            image_token: self.attachment_token(Kind::Image, image.attachment_key)?,
             rect: wire::ClearRect {
                 x: rect.x(),
                 y: rect.y(),
@@ -720,33 +751,61 @@ impl Context {
     /// releasing its image; the kernel also retires attachments on context drop.
     pub fn bind_image(&self, image: &Image) -> Result<u64, Error> {
         let raw = image.handle.as_raw() as u32;
+        let identity = image.attachment_key; // Private owning-wrapper identity, never command authority.
+        let mut registry = self.attachment_registry()?;
+        registry.prepare_bind(Kind::Image, identity)?;
         let mut request = gpu_raw::GpuContextAttachImage::new(raw);
         // SAFETY: Exact initialized context request and live child capability.
-        unsafe {
+        // Registry capacity is reserved before this possibly mutating control.
+        if let Err(error) = unsafe {
             self.handle.control(
                 commands::GPU_CONTEXT_ATTACH_IMAGE,
                 &mut request as *mut _ as usize,
             )
-        }?;
-        validate_response(request.abi_version, request.result).inspect_err(|_| {
-            // A successful result transferred attachment ownership even if its
-            // echoed ABI is malformed. Attempt retirement before reporting it.
-            if request.result == gpu_raw::GPU_RESULT_SUCCESS {
-                let _ = self.unbind_image(image);
-            }
-        })?;
-        if request.flags != 0
-            || request.reserved != 0
-            || request.image_handle != raw
-            || request.command_resource_token != image.token()
-        {
-            let _ = self.unbind_image(image);
-            return Err(Error::InvalidMetadata("image attachment"));
+        } {
+            registry.poison(); // Response transport cannot prove reference counts.
+            return Err(error.into());
         }
-        Ok(request.command_resource_token)
+        if let Err(error) = validate_response(request.abi_version, request.result) {
+            if request.abi_version != gpu_raw::GPU_ABI_VERSION
+                || request.result == gpu_raw::GPU_RESULT_SUCCESS
+                || request.result > gpu_raw::GPU_RESULT_DEVICE_LOST
+            {
+                registry.poison();
+            }
+            if request.result == gpu_raw::GPU_RESULT_SUCCESS {
+                let _ = self.detach_image_control(image);
+            }
+            return Err(error.into());
+        }
+        if request.flags != 0 || request.reserved != 0 || request.image_handle != raw {
+            registry.poison();
+            let _ = self.detach_image_control(image);
+            return Err(Error::InvalidMetadata("image attachment response"));
+        }
+        // The nonzero context token may differ from resource identity. Repeated
+        // attachments must return the same token until the final detach.
+        match registry.commit_bind(Kind::Image, identity, request.command_resource_token) {
+            Ok(token) => Ok(token),
+            Err(error) => {
+                let _ = self.detach_image_control(image);
+                Err(error.into())
+            }
+        }
     }
 
     pub fn unbind_image(&self, image: &Image) -> Result<(), Error> {
+        let mut registry = self.attachment_registry()?;
+        registry.token(Kind::Image, image.attachment_key)?;
+        if let Err(error) = self.detach_image_control(image) {
+            registry.poison();
+            return Err(error);
+        }
+        registry.commit_unbind(Kind::Image, image.attachment_key)?;
+        Ok(())
+    }
+
+    fn detach_image_control(&self, image: &Image) -> Result<(), Error> {
         let raw = image.handle.as_raw() as u32;
         let mut request = gpu_raw::GpuContextDetachImage::new(raw);
         // SAFETY: Exact initialized context request and live child capability.
@@ -776,31 +835,61 @@ impl Context {
 
     pub fn bind_buffer(&self, buffer: &Buffer) -> Result<u64, Error> {
         let raw = buffer.handle.as_raw() as u32;
+        let identity = buffer.attachment_key; // Private owning-wrapper identity, never command authority.
+        let mut registry = self.attachment_registry()?;
+        registry.prepare_bind(Kind::Buffer, identity)?;
         let mut request = gpu_raw::GpuContextAttachBuffer::new(raw);
         // SAFETY: Exact initialized context request and live child capability.
-        unsafe {
+        // Registry capacity is reserved before this possibly mutating control.
+        if let Err(error) = unsafe {
             self.handle.control(
                 commands::GPU_CONTEXT_ATTACH_BUFFER,
                 &mut request as *mut _ as usize,
             )
-        }?;
-        validate_response(request.abi_version, request.result).inspect_err(|_| {
-            if request.result == gpu_raw::GPU_RESULT_SUCCESS {
-                let _ = self.unbind_buffer(buffer);
-            }
-        })?;
-        if request.flags != 0
-            || request.reserved != 0
-            || request.buffer_handle != raw
-            || request.command_resource_token != buffer.token()
-        {
-            let _ = self.unbind_buffer(buffer);
-            return Err(Error::InvalidMetadata("buffer attachment"));
+        } {
+            registry.poison(); // Response transport cannot prove reference counts.
+            return Err(error.into());
         }
-        Ok(request.command_resource_token)
+        if let Err(error) = validate_response(request.abi_version, request.result) {
+            if request.abi_version != gpu_raw::GPU_ABI_VERSION
+                || request.result == gpu_raw::GPU_RESULT_SUCCESS
+                || request.result > gpu_raw::GPU_RESULT_DEVICE_LOST
+            {
+                registry.poison();
+            }
+            if request.result == gpu_raw::GPU_RESULT_SUCCESS {
+                let _ = self.detach_buffer_control(buffer);
+            }
+            return Err(error.into());
+        }
+        if request.flags != 0 || request.reserved != 0 || request.buffer_handle != raw {
+            registry.poison();
+            let _ = self.detach_buffer_control(buffer);
+            return Err(Error::InvalidMetadata("buffer attachment response"));
+        }
+        // The nonzero context token may differ from resource identity. Repeated
+        // attachments must return the same token until the final detach.
+        match registry.commit_bind(Kind::Buffer, identity, request.command_resource_token) {
+            Ok(token) => Ok(token),
+            Err(error) => {
+                let _ = self.detach_buffer_control(buffer);
+                Err(error.into())
+            }
+        }
     }
 
     pub fn unbind_buffer(&self, buffer: &Buffer) -> Result<(), Error> {
+        let mut registry = self.attachment_registry()?;
+        registry.token(Kind::Buffer, buffer.attachment_key)?;
+        if let Err(error) = self.detach_buffer_control(buffer) {
+            registry.poison();
+            return Err(error);
+        }
+        registry.commit_unbind(Kind::Buffer, buffer.attachment_key)?;
+        Ok(())
+    }
+
+    fn detach_buffer_control(&self, buffer: &Buffer) -> Result<(), Error> {
         let raw = buffer.handle.as_raw() as u32;
         let mut request = gpu_raw::GpuContextDetachBuffer::new(raw);
         // SAFETY: Exact initialized context request and live child capability.
@@ -839,6 +928,7 @@ impl Context {
         if !self.supports_image_upload() {
             return Err(Error::Unsupported);
         }
+        self.attachment_token(Kind::Image, image.attachment_key)?;
         policy::validate_image_rect(image.width(), image.height(), rect)?;
         let required = transfer_span(rect, stride, false)?;
         if pixels.len() < required {
@@ -888,6 +978,7 @@ impl Context {
         if !self.supports_image_readback() {
             return Err(Error::Unsupported);
         }
+        self.attachment_token(Kind::Image, image.attachment_key)?;
         policy::validate_image_rect(image.width(), image.height(), rect)?;
         let required = transfer_span(rect, stride, true)?;
         if pixels.len() < required {
@@ -934,6 +1025,7 @@ impl Context {
         if self.support & gpu_raw::GPU_EXECUTION_SUPPORT_MEMORY == 0 {
             return Err(Error::Unsupported);
         }
+        self.attachment_token(Kind::Buffer, buffer.attachment_key)?;
         policy::validate_buffer_write(buffer.byte_len(), offset, bytes.len())?;
         let mut request =
             gpu_raw::GpuContextUploadBuffer::new(buffer.handle.as_raw() as u32, offset, bytes)?;
@@ -1032,6 +1124,7 @@ impl Drop for AttachedBuffer<'_> {
 
 /// Independent owning native buffer; dropping it closes the child capability.
 pub struct Buffer {
+    attachment_key: ResourceKey,
     handle: Handle,
     info: GpuBufferInfo,
     byte_len: u64,
@@ -1058,6 +1151,7 @@ impl Buffer {
 /// Independent owning image and its immutable backend-selected layout.
 /// No pixels are copied, mapped, cleared, rendered or reinterpreted here.
 pub struct Image {
+    attachment_key: ResourceKey,
     handle: Handle,
     info: GpuImageInfo,
     layout: GpuImageLayout,

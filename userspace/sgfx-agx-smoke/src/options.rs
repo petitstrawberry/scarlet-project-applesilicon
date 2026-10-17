@@ -1,0 +1,50 @@
+pub struct Options {
+    pub clear: bool,
+    pub device: String,
+    pub directory: String,
+}
+impl Options {
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut result = Self {
+            clear: false,
+            device: "/dev/gpu0".into(),
+            directory: "/lib/sgfx".into(),
+        };
+        let mut positional = 0;
+        for arg in args {
+            if arg == "--clear" && !result.clear {
+                result.clear = true;
+            } else if arg.starts_with('-') || positional == 2 {
+                return Err("usage: sgfx-agx-smoke [--clear] [/dev/gpu0] [/lib/sgfx]".into());
+            } else {
+                match positional {
+                    0 => result.device = arg,
+                    _ => result.directory = arg,
+                }
+                positional += 1;
+            }
+        }
+        Ok(result)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        Options::parse(args.iter().map(|s| (*s).into()))
+    }
+    #[test]
+    fn transfer_stays_default_and_clear_is_explicit() {
+        let default = parse(&[]).unwrap();
+        assert!(!default.clear);
+        assert_eq!(default.device, "/dev/gpu0");
+        assert_eq!(default.directory, "/lib/sgfx");
+        let custom = parse(&["/dev/gpu1", "--clear", "/custom"]).unwrap();
+        assert!(custom.clear);
+        assert_eq!(custom.device, "/dev/gpu1");
+        assert_eq!(custom.directory, "/custom");
+        assert!(parse(&["--clear", "--clear"]).is_err());
+        assert!(parse(&["--fake"]).is_err());
+        assert!(parse(&["a", "b", "c"]).is_err());
+    }
+}

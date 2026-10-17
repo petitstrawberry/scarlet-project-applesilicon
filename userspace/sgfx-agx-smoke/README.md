@@ -1,8 +1,9 @@
-# AGX SGFX transfer smoke
+# AGX SGFX transfer and GPU clear smoke
 
 This executable opens the real AGX SGFX v2 plugin through the upstream
 `sgfx-backend-loader` manifest discovery and dynamic loader. It does not link
-an in-process fake backend, request a render pass, or claim GPU draw support.
+an in-process fake backend. Default mode checks transfers; explicit `--clear`
+adds real clear render passes. Neither mode issues draw commands.
 
 It requires a ready `/dev/gpu0`, `/bin/scarlet-ld`, and the installed pair:
 
@@ -34,7 +35,23 @@ On the Scarlet shell:
 ```
 
 Both arguments are optional. For a different installed driver directory, pass
-it as the second argument. The ELF interpreter supplies the only undefined
+it as the second argument. To require real GPU clear jobs as well:
+
+```sh
+/bin/sgfx-agx-smoke --clear /dev/gpu0 /lib/sgfx
+```
+
+`--clear` requires the actual kernel `GPU_CLEAR_JOB` capability, READY state,
+native QUEUE and transfer support, a 64-byte command limit, backend identity
+`scarlet-agx-g13g`, and the exact supported AGX dialect token/version/features.
+Missing support is a failure; there is no CPU clear or fallback. The pinned
+public SGFX ABI has no dedicated clear capability bit; its general RENDERING
+and ASYNC flags remain off. A read-only native capability query gates this
+test, while resource creation, every job and readback use the real SGFX loader
+and plugin exclusively. Plugin whole-batch preflight independently admits
+the native clear transport.
+
+The ELF interpreter supplies the only undefined
 symbols (`dlopen`, `dlsym`, `dlerror`); the executable has no DT_NEEDED dependency
 on the VirGL library named by the existing general SGFX link configuration.
 
@@ -54,6 +71,27 @@ The test records canonical borrowed SGFX IR and checks:
    and closed. Logical image/buffer retirement is synchronized, the session,
    context and device are dropped, and the retained receipt still completes.
 
+Clear mode additionally gives the image `RENDER_ATTACHMENT` usage and performs
+two separate real jobs. Before **each** job, it re-uploads and verifies the
+nonuniform original image. Each clear recording contains only canonical
+`BeginRenderPass(LoadOp::Clear, StoreOp::Store)` and `EndRenderPass`, targeting
+the full 73×67 image with one BGRA8 attachment and no depth or draw commands.
+The two expected BGRA colors are `[203, 91, 17, 247]` and `[79, 37, 231, 113]`,
+converted to normalized RGBA only for the recorded clear color.
+
+Each accepted receipt must reach COMPLETE before subsequent transfers. After
+each clear, full and 51×41 partial readbacks compare every returned pixel
+against the known color and verify every untouched destination pixel, 17-byte
+row padding and 32 allocation canary bytes. The second color differs in all
+channels, exposing stale first-job output. The last clear receipt remains live
+through resource/session/device cleanup. No expected image is constructed on
+the CPU; comparison uses four scalar expected bytes.
+
+Each successful job prints `SGFX_AGX_SMOKE_CLEAR_JOB_OK`; both must pass before
+`SGFX_AGX_SMOKE_CLEAR_PASS jobs=2 73x67`. Overall success still requires the
+existing cleanup check and final `SGFX_AGX_SMOKE_PASS` marker. Default transfer
+mode retains its existing checks and markers.
+
 Success prints `SGFX_AGX_SMOKE_PASS` and exits zero. Failures print
 `SGFX_AGX_SMOKE_FAIL: ...` and exit nonzero, including unsupported capabilities,
 partial submissions, failed waits, pixel mismatches or dynamic-loader errors.
@@ -67,7 +105,9 @@ created by the test. Metadata snapshots and canonical command words are the
 normal cold-path SGFX allocations.
 
 Host tests execute the actual fixture IR and comparison code without issuing
-Scarlet syscalls:
+Scarlet syscalls. They verify balanced full-image clear/store IR for both
+colors, explicit CLI selection, and rejection of unwritten or stale old data;
+they do not emulate GPU clear pixels:
 
 ```sh
 cargo test --locked --manifest-path userspace/sgfx-agx-smoke/Cargo.toml

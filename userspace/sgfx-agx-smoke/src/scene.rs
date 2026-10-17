@@ -12,6 +12,8 @@ pub const BUFFER_OFFSET: u64 = 16375;
 pub const BUFFER_BYTES: usize = 271;
 pub const CANARY: u8 = 0xa5;
 pub const GUARD_BYTES: usize = 32;
+// Independent expected BGRA bytes; all channels differ to catch swizzles.
+pub const CLEAR_COLORS: [[u8; 4]; 2] = [[203, 91, 17, 247], [79, 37, 231, 113]];
 
 pub struct Scene {
     pub table: ir::ResourceTable,
@@ -20,13 +22,25 @@ pub struct Scene {
 }
 impl Scene {
     pub fn new() -> Result<Self, ir::Error> {
+        Self::with_clear(false)
+    }
+
+    pub fn new_clear() -> Result<Self, ir::Error> {
+        Self::with_clear(true)
+    }
+
+    fn with_clear(clear: bool) -> Result<Self, ir::Error> {
         let table = ir::ResourceTable::new();
         table.enable_abi_commands();
+        let mut usage = ir::TextureUsage::COPY_SRC | ir::TextureUsage::COPY_DST;
+        if clear {
+            usage |= ir::TextureUsage::RENDER_ATTACHMENT;
+        }
         let image = table
             .define_texture(ir::TextureDesc::new(
                 ir::TextureFormat::Bgra8Unorm,
                 ir::Extent2D::new(WIDTH, HEIGHT)?,
-                ir::TextureUsage::COPY_SRC | ir::TextureUsage::COPY_DST,
+                usage,
             )?)?
             .id();
         let buffer = table
@@ -65,6 +79,26 @@ impl Scene {
         )?;
         encoder.finish()
     }
+
+    pub fn record_clear(&self, bgra: [u8; 4]) -> Result<ir::CommandBuffer<'_, '_>, ir::Error> {
+        let [b, g, r, a] = bgra;
+        let color = ir::Color::rgba(
+            f32::from(r) / 255.0,
+            f32::from(g) / 255.0,
+            f32::from(b) / 255.0,
+            f32::from(a) / 255.0,
+        )?;
+        let pass = ir::RenderPassDesc::new(
+            &self.table,
+            self.table.texture_ref(self.image)?,
+            ir::PixelRect::new(0, 0, WIDTH, HEIGHT)?,
+            ir::LoadOp::Clear(color),
+            ir::StoreOp::Store,
+        )?;
+        let mut encoder = ir::CommandEncoder::new(&self.table);
+        encoder.begin_render_pass(pass)?.end()?;
+        encoder.finish()
+    }
 }
 
 pub fn pixel(x: u32, y: u32, patch: bool) -> [u8; 4] {
@@ -99,6 +133,30 @@ pub fn output_len() -> usize {
 }
 
 pub fn check_output(bytes: &[u8], patched: bool, rect: (u32, u32, u32, u32)) -> Result<(), String> {
+    check_pixels(bytes, rect, |x, y| {
+        let in_patch = patched
+            && x >= PATCH.0
+            && x < PATCH.0 + PATCH.2
+            && y >= PATCH.1
+            && y < PATCH.1 + PATCH.3;
+        let (px, py) = if in_patch {
+            (x - PATCH.0, y - PATCH.1)
+        } else {
+            (x, y)
+        };
+        pixel(px, py, in_patch)
+    })
+}
+
+pub fn check_clear(bytes: &[u8], bgra: [u8; 4], rect: (u32, u32, u32, u32)) -> Result<(), String> {
+    check_pixels(bytes, rect, |_, _| bgra)
+}
+
+fn check_pixels(
+    bytes: &[u8],
+    rect: (u32, u32, u32, u32),
+    expected_pixel: impl Fn(u32, u32) -> [u8; 4],
+) -> Result<(), String> {
     if bytes.len() != output_len() {
         return Err("output allocation length changed".into());
     }
@@ -113,17 +171,7 @@ pub fn check_output(bytes: &[u8], patched: bool, rect: (u32, u32, u32, u32)) -> 
             && y >= rect.1 as usize
             && y < (rect.1 + rect.3) as usize;
         let expected = if inside {
-            let in_patch = patched
-                && x >= PATCH.0 as usize
-                && x < (PATCH.0 + PATCH.2) as usize
-                && y >= PATCH.1 as usize
-                && y < (PATCH.1 + PATCH.3) as usize;
-            let (px, py) = if in_patch {
-                (x as u32 - PATCH.0, y as u32 - PATCH.1)
-            } else {
-                (x as u32, y as u32)
-            };
-            pixel(px, py, in_patch)[column % 4]
+            expected_pixel(x as u32, y as u32)[column % 4]
         } else {
             CANARY
         };
@@ -140,6 +188,63 @@ pub fn check_output(bytes: &[u8], patched: bool, rect: (u32, u32, u32, u32)) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clear_records_only_full_image_begin_clear_store_end_for_two_distinct_colors() {
+        let scene = Scene::new_clear().unwrap();
+        assert_ne!(CLEAR_COLORS[0], CLEAR_COLORS[1]);
+        for bgra in CLEAR_COLORS {
+            let commands = scene.record_clear(bgra).unwrap();
+            assert_eq!(commands.abi_batch().unwrap().count, 2);
+            let mut reader = commands.command_reader();
+            match reader.next_command().unwrap().unwrap() {
+                ir::Command::BeginRenderPass(pass) => {
+                    assert_eq!(
+                        pass.target().slot(),
+                        scene.table.texture_ref(scene.image).unwrap().slot()
+                    );
+                    assert_eq!(
+                        pass.area(),
+                        ir::PixelRect::new(0, 0, WIDTH, HEIGHT).unwrap()
+                    );
+                    assert_eq!(pass.store(), ir::StoreOp::Store);
+                    assert!(pass.depth_attachment().is_none());
+                    assert_eq!(pass.color_attachments().count(), 1);
+                    let ir::LoadOp::Clear(color) = pass.load() else {
+                        panic!("not a clear pass")
+                    };
+                    let [b, g, r, a] = bgra;
+                    assert_eq!(
+                        color.components(),
+                        [r, g, b, a].map(|v| f32::from(v) / 255.0)
+                    );
+                }
+                _ => panic!("clear must start a real render pass"),
+            }
+            assert!(matches!(
+                reader.next_command().unwrap(),
+                Some(ir::Command::EndRenderPass)
+            ));
+            assert!(reader.next_command().unwrap().is_none());
+        }
+        assert!(Scene::new().unwrap().record_clear(CLEAR_COLORS[0]).is_err());
+    }
+    #[test]
+    fn clear_comparison_rejects_unwritten_output_and_nonuniform_old_data() {
+        let output = vec![CANARY; output_len()];
+        for color in CLEAR_COLORS {
+            assert!(check_clear(&output, color, (0, 0, WIDTH, HEIGHT)).is_err());
+        }
+        let mut output = vec![CANARY; output_len()];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let offset = (y * OUTPUT_STRIDE + x * 4) as usize;
+                output[offset..offset + 4].copy_from_slice(&pixel(x, y, false));
+            }
+        }
+        for color in CLEAR_COLORS {
+            assert!(check_clear(&output, color, (0, 0, WIDTH, HEIGHT)).is_err());
+        }
+    }
     #[test]
     fn actual_ir_keeps_borrowed_upload_addresses_and_crosses_16k_buffer_boundary() {
         let scene = Scene::new().unwrap();

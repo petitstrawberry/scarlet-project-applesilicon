@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "agx-submit-wire"
+version = "0.1.0"
+
+[[package]]
 name = "gpu-raw"
 version = "1.0.0"
 source = "git+https://github.com/petitstrawberry/Scarlet?rev=78761c24e5f1b4f15d802bd136c79ab29f302148#78761c24e5f1b4f15d802bd136c79ab29f302148"
@@ -37,6 +41,7 @@ dependencies = [
 name = "sgfx-agx-smoke"
 version = "0.1.0"
 dependencies = [
+ "agx-submit-wire",
  "gpu-raw",
  "scarlet-os",
  "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=22c0ce20ae5d86869da7ac7c612028163c069010)",

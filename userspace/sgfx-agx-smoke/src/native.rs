@@ -1,4 +1,5 @@
 use crate::{log, scene::*};
+use agx_submit_wire::native as wire;
 use scarlet_os::handle::Handle;
 use sgfx_backend_abi as abi;
 use sgfx_backend_loader::{LoadedBackend, discover};
@@ -89,6 +90,16 @@ fn readback(
     patched: bool,
     rect: (u32, u32, u32, u32),
 ) -> Result<()> {
+    readback_bytes(session, slot, output, rect)?;
+    check_output(output, patched, rect)
+}
+
+fn readback_bytes(
+    session: &Owned<'_>,
+    slot: u32,
+    output: &mut [u8],
+    rect: (u32, u32, u32, u32),
+) -> Result<()> {
     output.fill(CANARY);
     let len = (OUTPUT_STRIDE * HEIGHT) as usize;
     // SAFETY: Output is exclusively borrowed through the synchronous call;
@@ -111,7 +122,67 @@ fn readback(
         },
         "image readback",
     )?;
-    check_output(output, patched, rect)
+    Ok(())
+}
+
+// Read-only capability probe. All resource operations and clear jobs below
+// still go through the dynamically loaded SGFX plugin, never a second backend.
+fn require_gpu_clear(path: &str) -> Result<()> {
+    let gpu = gpu_raw::Gpu::open(path).map_err(|e| format!("clear capability open: {e:?}"))?;
+    let info = gpu
+        .query_info()
+        .map_err(|e| format!("clear capability query: {e:?}"))?;
+    let support = gpu_raw::GPU_EXECUTION_SUPPORT_MEMORY
+        | gpu_raw::GPU_EXECUTION_SUPPORT_IMAGE_UPLOAD
+        | gpu_raw::GPU_EXECUTION_SUPPORT_IMAGE_READBACK
+        | gpu_raw::GPU_EXECUTION_SUPPORT_QUEUE;
+    let features = wire::LINEAR_BGRA_TRANSFER | wire::GPU_CLEAR_JOB;
+    if info.abi_version != gpu_raw::GPU_ABI_VERSION
+        || info.result != gpu_raw::GPU_RESULT_SUCCESS
+        || info.reserved != 0
+        || info.backend_id_len as usize != wire::KERNEL_ID.len()
+        || info.backend_id_bytes() != wire::KERNEL_ID
+        || info.backend_info_len as usize > info.backend_info.len()
+        || info.device_state != gpu_raw::GPU_DEVICE_STATE_READY
+        || info.execution_support & support != support
+        || info.max_opaque_command_size != wire::CLEAR_PACKET_SIZE as u32
+        || info.backend_feature_bits & features != features
+    {
+        return Err(format!(
+            "--clear requires real READY/QUEUE/GPU_CLEAR_JOB: state={} support={:#x} features={:#x}",
+            info.device_state, info.execution_support, info.backend_feature_bits
+        ));
+    }
+    let mut dialect = gpu_raw::GpuQueryDialect::new(wire::DIALECT_INDEX);
+    // SAFETY: Official initialized record, exclusively borrowed for this query.
+    unsafe {
+        gpu.as_handle().control(
+            gpu_raw::commands::GPU_QUERY_DIALECT,
+            &mut dialect as *mut _ as usize,
+        )
+    }
+    .map_err(|e| format!("clear dialect query: {e:?}"))?;
+    if dialect.abi_version != gpu_raw::GPU_ABI_VERSION
+        || dialect.result != gpu_raw::GPU_RESULT_SUCCESS
+        || dialect.flags != 0
+        || dialect.reserved != 0
+        || dialect.reserved2 != 0
+        || dialect.reserved3 != 0
+        || dialect.dialect_index != wire::DIALECT_INDEX
+        || dialect.dialect_token != wire::DIALECT_TOKEN
+        || dialect.dialect_info_len as usize != wire::DESCRIPTOR_SIZE
+    {
+        return Err("--clear: unexpected native AGX dialect response".into());
+    }
+    let actual = wire::parse_descriptor(dialect.dialect_info_bytes())
+        .map_err(|e| format!("--clear: invalid native descriptor: {e:?}"))?;
+    if actual & features != features {
+        return Err("--clear: GPU_CLEAR_JOB is not advertised; no fallback".into());
+    }
+    log(format_args!(
+        "SGFX_AGX_SMOKE_GPU_CLEAR_CAP_OK features={actual:#x}\n"
+    ));
+    Ok(())
 }
 fn inspect_image(session: &Owned<'_>, slot: u32) -> Result<()> {
     let mut info = abi::ImageInfo {
@@ -165,14 +236,17 @@ fn inspect_image(session: &Owned<'_>, slot: u32) -> Result<()> {
 }
 
 pub fn run() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() > 2 {
-        return Err("usage: sgfx-agx-smoke [/dev/gpu0] [/lib/sgfx]".into());
+    let options = crate::options::Options::parse(std::env::args().skip(1))?;
+    let path = options.device.as_str();
+    if options.clear {
+        require_gpu_clear(path)?;
     }
-    let path = args.first().map(String::as_str).unwrap_or("/dev/gpu0");
-    let directory = args.get(1).cloned().unwrap_or_else(|| "/lib/sgfx".into());
-    let manifest = discover(&[directory], "scarlet-agx-g13g", Some("scarlet-agx"))
-        .map_err(|e| format!("driver discovery: {e}"))?;
+    let manifest = discover(
+        &[options.directory],
+        "scarlet-agx-g13g",
+        Some("scarlet-agx"),
+    )
+    .map_err(|e| format!("driver discovery: {e}"))?;
     let loaded = LoadedBackend::load(&manifest).map_err(|e| format!("driver load: {e}"))?;
     let api = &loaded.api;
     log(format_args!(
@@ -192,7 +266,12 @@ pub fn run() -> Result<()> {
     let context = object(api, "context create", api.drop_context, |out| unsafe {
         (api.create_context)(device.raw, out)
     })?;
-    let scene = Scene::new().map_err(|e| format!("resource definitions: {e:?}"))?;
+    let scene = if options.clear {
+        Scene::new_clear()
+    } else {
+        Scene::new()
+    }
+    .map_err(|e| format!("resource definitions: {e:?}"))?;
     let slot = scene
         .table
         .texture_ref(scene.image)
@@ -231,7 +310,7 @@ pub fn run() -> Result<()> {
         "SGFX_AGX_SMOKE_BASE_OK {}x{} buffer_offset={} bytes={}\n",
         WIDTH, HEIGHT, BUFFER_OFFSET, BUFFER_BYTES
     ));
-    let retained_receipt = {
+    let mut retained_receipt = {
         let commands = scene
             .record(&patch, true, &buffer)
             .map_err(|e| format!("patch recording: {e:?}"))?;
@@ -240,6 +319,39 @@ pub fn run() -> Result<()> {
     readback(&session, slot, &mut output, true, (0, 0, WIDTH, HEIGHT))?;
     readback(&session, slot, &mut output, true, READ_RECT)?;
     log(format_args!("SGFX_AGX_SMOKE_PATCH_AND_STRIDE_OK\n"));
+    if options.clear {
+        for (job, bgra) in CLEAR_COLORS.into_iter().enumerate() {
+            // Re-upload nonuniform old pixels before EACH real clear job, so
+            // neither a previous clear nor untouched allocation can pass.
+            let upload = scene
+                .record(&base, false, &buffer)
+                .map_err(|e| format!("pre-clear upload recording: {e:?}"))?;
+            let receipt = submit(&session, &upload)?;
+            readback(&session, slot, &mut output, false, (0, 0, WIDTH, HEIGHT))?;
+            drop(receipt);
+            let commands = scene
+                .record_clear(bgra)
+                .map_err(|e| format!("clear recording: {e:?}"))?;
+            retained_receipt = submit(&session, &commands)?;
+            // submit already waited for a terminal COMPLETE receipt. Transfers
+            // occur only after retirement of this accepted native clear job.
+            for rect in [(0, 0, WIDTH, HEIGHT), READ_RECT] {
+                readback_bytes(&session, slot, &mut output, rect)?;
+                check_clear(&output, bgra, rect)?;
+            }
+            log(format_args!(
+                "SGFX_AGX_SMOKE_CLEAR_JOB_OK job={} bgra={bgra:?} stride={}\n",
+                job + 1,
+                OUTPUT_STRIDE
+            ));
+        }
+        log(format_args!(
+            "SGFX_AGX_SMOKE_CLEAR_PASS jobs={} {}x{}\n",
+            CLEAR_COLORS.len(),
+            WIDTH,
+            HEIGHT
+        ));
+    }
     scene
         .table
         .release_texture(scene.image)

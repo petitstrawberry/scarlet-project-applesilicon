@@ -3,6 +3,9 @@
 //! host; no runtime allocation or copy is required to inspect these artifacts.
 #![no_std]
 
+pub mod resident;
+pub use resident::merge_upper_bits;
+
 pub const SCHEMA: u32 = 1;
 pub const MESA_REV: &str = "335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb";
 pub const SAMPLE_SIZE: u8 = 8;

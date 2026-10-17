@@ -16,6 +16,21 @@ image=o['image'];assert(image['width'],image['height'],image['stride'])==(67,35,
 assert len(bytes.fromhex(image['pbe']))==len(bytes.fromhex(image['texture']))==24
 assert len(bytes.fromhex(image['sampler']))==8
 assert m['sample_size']==8 and m['tib_blocks']==4
+r=json.loads((p/'resident_oracle.json').read_text())
+assert r['schema']==1 and r['mesa_rev']==m['mesa_rev'] and len(r['cases'])==4
+for case in r['cases']:
+ assert case['usc_base']%(1<<32)==0 and case['resident_gpu']%256==0
+ assert 0<=case['resident_gpu']-case['usc_base']<=(1<<32)-1024
+ i=case['image'];assert 1<=i['width']<=16384 and 1<=i['height']<=16384
+ assert i['stride']%16==0 and i['width']*4<=i['stride']<=1<<21
+ assert i['size']==(i['stride']*i['height']+127)&~127
+ assert len(bytes.fromhex(i['pbe']))==len(bytes.fromhex(i['texture']))==24
+ assert len(bytes.fromhex(i['sampler']))==8
+ assert [s['name'] for s in case['programs']]==['bg_clear','bg_load','eot_store']
+ for n,s in enumerate(case['programs']):
+  assert s['shader_offset']==case['resident_gpu']-case['usc_base']+n*128
+  assert len(bytes.fromhex(s['counts']))==4
+  assert len(bytes.fromhex(s['usc']))==(32 if n==1 else 24)
 for line in (p/'SHA256SUMS').read_text().splitlines():
  expected,name=line.split('  ',1);assert hashlib.sha256((p/name).read_bytes()).hexdigest()==expected
-print('Verified all three compiler outputs, metadata, descriptor oracle and manifest.')
+print('Verified three compiler outputs, metadata, descriptor/USC oracles (four relocations) and manifest.')

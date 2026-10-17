@@ -144,21 +144,20 @@ static struct agx_shader_part compile(enum variant v,
   return result;
 }
 
-static void descriptor_oracles(FILE *f) {
-  /* Odd dimensions deliberately exercise pitch. AIL chooses 384 bytes/row. */
-  struct ail_layout layout = {.width_px = 67,
-                              .height_px = 35,
+static void descriptor_oracles(FILE *f, uint32_t width, uint32_t height,
+                               uint32_t pitch, uint64_t image_gpu) {
+  struct ail_layout layout = {.width_px = width,
+                              .height_px = height,
                               .depth_px = 1,
                               .levels = 1,
                               .sample_count_sa = 1,
                               .format = PIPE_FORMAT_B8G8R8A8_UNORM,
                               .tiling = AIL_TILING_LINEAR,
                               .renderable = true,
-                              .writeable_image = true};
+                              .writeable_image = true,
+                              .linear_stride_B = pitch};
   ail_make_miptree(&layout);
   unsigned stride = ail_get_linear_stride_B(&layout, 0);
-  if (stride != 384)
-    die("unexpected BGRA8 linear layout");
   struct agx_pbe_packed pbe;
   agx_pack(&pbe, PBE, cfg) {
     cfg.dimension = AGX_TEXTURE_DIMENSION_2D;
@@ -169,9 +168,9 @@ static void descriptor_oracles(FILE *f) {
     cfg.swizzle_g = 1;
     cfg.swizzle_b = 0;
     cfg.swizzle_a = 3;
-    cfg.width = 67;
-    cfg.height = 35;
-    cfg.buffer = IMAGE_GPU;
+    cfg.width = width;
+    cfg.height = height;
+    cfg.buffer = image_gpu;
     cfg.level = 0;
     cfg.layers = 1;
     cfg.levels = 1;
@@ -187,11 +186,11 @@ static void descriptor_oracles(FILE *f) {
     cfg.swizzle_g = AGX_CHANNEL_G;
     cfg.swizzle_b = AGX_CHANNEL_R;
     cfg.swizzle_a = AGX_CHANNEL_A;
-    cfg.width = 67;
-    cfg.height = 35;
+    cfg.width = width;
+    cfg.height = height;
     cfg.first_level = 0;
     cfg.last_level = 0;
-    cfg.address = IMAGE_GPU;
+    cfg.address = image_gpu;
     cfg.depth = 1;
     cfg.stride = stride - 16;
   }
@@ -209,9 +208,9 @@ static void descriptor_oracles(FILE *f) {
     cfg.compare_func = AGX_COMPARE_FUNC_ALWAYS;
   }
   fprintf(f,
-          "\"image\":{\"gpu_va\":%llu,\"width\":67,\"height\":35,\"stride\":%u,"
+          "\"image\":{\"gpu_va\":%llu,\"width\":%u,\"height\":%u,\"stride\":%u,"
           "\"size\":%llu,\"pbe\":",
-          (unsigned long long)IMAGE_GPU, stride,
+          (unsigned long long)image_gpu, width, height, stride,
           (unsigned long long)layout.size_B);
   hex(f, &pbe, sizeof(pbe));
   fprintf(f, ",\"texture\":");
@@ -221,39 +220,42 @@ static void descriptor_oracles(FILE *f) {
   fprintf(f, "},\n");
 }
 static void program_oracle(FILE *f, enum variant v, struct agx_shader_part *p,
-                           struct agx_tilebuffer_layout *tib) {
+                           struct agx_tilebuffer_layout *tib,
+                           uint32_t shader_offset, uint64_t clear_gpu,
+                           uint64_t texture_gpu, uint64_t sampler_gpu,
+                           uint64_t pbe_gpu) {
   uint8_t bytes[128] = {0};
   struct agx_usc_builder b = agx_usc_builder(bytes, sizeof(bytes));
   if (v == BG_CLEAR)
-    agx_usc_uniform(&b, 4, 8, CLEAR_GPU);
+    agx_usc_uniform(&b, 4, 8, clear_gpu);
   if (v == BG_LOAD) {
     agx_usc_pack(&b, TEXTURE, cfg) {
       cfg.start = 0;
       cfg.count = 1;
-      cfg.buffer = TEXTURE_GPU;
+      cfg.buffer = texture_gpu;
     }
     agx_usc_pack(&b, SAMPLER, cfg) {
       cfg.start = 0;
       cfg.count = 1;
-      cfg.buffer = SAMPLER_GPU;
+      cfg.buffer = sampler_gpu;
     }
   }
   if (v == EOT_STORE) {
     agx_usc_pack(&b, TEXTURE, cfg) {
       cfg.start = 0;
       cfg.count = 1;
-      cfg.buffer = PBE_GPU;
+      cfg.buffer = pbe_gpu;
     }
   }
   agx_usc_push_packed(&b, SHARED, &tib->usc);
   agx_usc_pack(&b, SHADER, cfg) {
-    cfg.code = SHADER_OFFSET + p->info.main_offset;
+    cfg.code = shader_offset + p->info.main_offset;
     cfg.unk_2 = 0;
   }
   agx_usc_pack(&b, REGISTERS, cfg) { cfg.register_count = p->info.nr_gprs; }
   if (p->info.has_preamble) {
     agx_usc_pack(&b, PRESHADER, cfg) {
-      cfg.code = SHADER_OFFSET + p->info.preamble_offset;
+      cfg.code = shader_offset + p->info.preamble_offset;
     }
   } else {
     agx_usc_pack(&b, NO_PRESHADER, cfg);
@@ -271,14 +273,54 @@ static void program_oracle(FILE *f, enum variant v, struct agx_shader_part *p,
   fprintf(f,
           "{\"name\":\"%s\",\"shader_offset\":%u,\"clear_gpu\":%llu,\"texture_"
           "gpu\":%llu,\"sampler_gpu\":%llu,\"pbe_gpu\":%llu,\"counts\":",
-          names[v], SHADER_OFFSET, (unsigned long long)CLEAR_GPU,
-          (unsigned long long)TEXTURE_GPU, (unsigned long long)SAMPLER_GPU,
-          (unsigned long long)PBE_GPU);
+          names[v], shader_offset, (unsigned long long)clear_gpu,
+          (unsigned long long)texture_gpu, (unsigned long long)sampler_gpu,
+          (unsigned long long)pbe_gpu);
   hex(f, &counts, sizeof(counts));
   fprintf(f, ",\"usc\":");
   hex(f, bytes, b.head - bytes);
   fputc('}', f);
 }
+
+/* Independent fixture producer: actual Mesa packer, no Rust encoder or copied
+ * packet literals. Exercise high window offsets, addresses and pitch fields. */
+static void resident_oracles(const char *dir,
+                             struct agx_shader_part compiled[3],
+                             struct agx_tilebuffer_layout *tib) {
+  const struct {
+    uint64_t base, resident, image;
+    uint32_t width, height, pitch;
+  } cases[] = {
+      {0x1100000000ull, 0x1100010000ull, IMAGE_GPU, 67, 35, 384},
+      {0x7e00000000ull, 0x7efffffc00ull, 0x1234567800ull, 16384, 3, 65536},
+      {0x1200000000ull, 0x1201234500ull, 0x21230ull, 1, 1, 16},
+      {0x1100000000ull, 0x1100123400ull, 0x756789ab00ull, 8193, 1, 0x200000},
+  };
+  FILE *f = open_output(dir, "resident_oracle", ".json");
+  fprintf(f, "{\"schema\":1,\"mesa_rev\":\"%s\",\"cases\":[\n", MESA_REV);
+  for (unsigned c = 0; c < ARRAY_SIZE(cases); c++) {
+    fprintf(f, "{\"usc_base\":%llu,\"resident_gpu\":%llu,",
+            (unsigned long long)cases[c].base,
+            (unsigned long long)cases[c].resident);
+    descriptor_oracles(f, cases[c].width, cases[c].height, cases[c].pitch,
+                       cases[c].image);
+    fprintf(f, "\"programs\":[\n");
+    for (enum variant v = BG_CLEAR; v <= EOT_STORE; v++) {
+      program_oracle(f, v, &compiled[v], tib,
+                     (uint32_t)(cases[c].resident - cases[c].base) + (v * 128),
+                     cases[c].resident + 0x2c0, cases[c].resident + 0x240,
+                     cases[c].resident + 0x280, cases[c].resident + 0x300);
+      if (v != EOT_STORE)
+        fputs(",\n", f);
+    }
+    fputs("]}", f);
+    if (c + 1 < ARRAY_SIZE(cases))
+      fputs(",\n", f);
+  }
+  fputs("\n]}\n", f);
+  finish(f);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2)
     die("usage: sgfx_agx_compile OUT_DIRECTORY");
@@ -299,10 +341,12 @@ int main(int argc, char **argv) {
   fprintf(oracle,
           "{\"schema\":1,\"mesa_rev\":\"%s\",\"shader_base\":73014444032,",
           MESA_REV);
-  descriptor_oracles(oracle);
+  descriptor_oracles(oracle, 67, 35, 0, IMAGE_GPU);
   fprintf(oracle, "\"programs\":[\n");
+  struct agx_shader_part compiled[3];
   for (enum variant v = BG_CLEAR; v <= EOT_STORE; v++) {
-    struct agx_shader_part p = compile(v, &tib);
+    compiled[v] = compile(v, &tib);
+    struct agx_shader_part p = compiled[v];
     const struct agx_shader_info *i = &p.info;
     FILE *bin = open_output(argv[1], names[v], ".bin");
     if (fwrite(p.binary, 1, i->binary_size, bin) != i->binary_size)
@@ -325,17 +369,20 @@ int main(int argc, char **argv) {
             v == BG_CLEAR ? 12 : 0, i->scratch_size, i->preamble_scratch_size,
             i->rodata.offset, i->rodata.size_16, i->rodata.base_uniform,
             i->uses_txf ? "true" : "false");
-    program_oracle(oracle, v, &p, &tib);
+    program_oracle(oracle, v, &p, &tib, SHADER_OFFSET, CLEAR_GPU, TEXTURE_GPU,
+                   SAMPLER_GPU, PBE_GPU);
     if (v != EOT_STORE) {
       fputs(",\n", meta);
       fputs(",\n", oracle);
     }
-    free(p.binary);
   }
   fputs("\n]}\n", meta);
   fputs("\n]}\n", oracle);
   finish(meta);
   finish(oracle);
+  resident_oracles(argv[1], compiled, &tib);
+  for (unsigned v = 0; v < 3; v++)
+    free(compiled[v].binary);
   glsl_type_singleton_decref();
   return 0;
 }

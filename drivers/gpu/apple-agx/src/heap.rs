@@ -52,6 +52,7 @@ pub struct FirmwareHeap {
     next_gpu: u64,
     end_gpu: u64,
     protection: Protection,
+    work_vm: bool,
 }
 
 impl FirmwareHeap {
@@ -106,7 +107,118 @@ impl FirmwareHeap {
             next_gpu: start,
             end_gpu: end,
             protection,
+            work_vm: false,
         })
+    }
+
+    /// GPU-only lower mappings in the unpublished, resident execution VM.
+    pub fn new_work(start: u64, end: u64, protection: Protection) -> Result<Self, &'static str> {
+        if start == 0 || start >= end || end > (1 << 39) || (start | end) & (PAGE_SIZE - 1) != 0 {
+            return Err("apple-agx: invalid execution heap range");
+        }
+        let id = NEXT_HEAP
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .map_err(|_| "apple-agx: heap identity exhausted")?;
+        Ok(Self {
+            id,
+            slabs: Vec::new(),
+            next_gpu: start,
+            end_gpu: end,
+            protection,
+            work_vm: true,
+        })
+    }
+
+    pub(crate) fn cpu_address(&self, allocation: &Allocation) -> Result<usize, &'static str> {
+        if allocation.heap != self.id {
+            return Err("apple-agx: foreign allocation");
+        }
+        let slab = self
+            .slabs
+            .get(allocation.slab)
+            .ok_or("apple-agx: invalid allocation slab")?;
+        if allocation
+            .offset
+            .checked_add(allocation.length)
+            .is_none_or(|end| end > slab.cursor)
+            || allocation.gpu != slab.gpu + allocation.offset as u64
+        {
+            return Err("apple-agx: invalid resident allocation bounds");
+        }
+        slab.pages
+            .as_vaddr()
+            .checked_add(allocation.offset)
+            .ok_or("apple-agx: allocation pointer overflow")
+    }
+
+    /// # Safety
+    /// The range is exclusively CPU-owned (for a TX ring, its reserved slot).
+    /// Other records in this allocation may be live and are never borrowed.
+    pub(crate) unsafe fn bytes_mut_range(
+        &mut self,
+        allocation: &Allocation,
+        offset: usize,
+        length: usize,
+    ) -> Result<&mut [u8], &'static str> {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > allocation.length)
+        {
+            return Err("apple-agx: resident write range outside allocation");
+        }
+        let start = self
+            .cpu_address(allocation)?
+            .checked_add(offset)
+            .ok_or("apple-agx: resident write pointer overflow")?;
+        Ok(unsafe { core::slice::from_raw_parts_mut(start as *mut u8, length) })
+    }
+
+    /// Publish only an exclusively CPU-written range, never a live FW cursor.
+    /// # Safety
+    /// Firmware/GPU must not write any cache line intersecting this range.
+    pub(crate) unsafe fn clean_range(
+        &self,
+        allocation: &Allocation,
+        offset: usize,
+        length: usize,
+    ) -> Result<(), &'static str> {
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > allocation.length)
+        {
+            return Err("apple-agx: cache range outside allocation");
+        }
+        let start = self
+            .cpu_address(allocation)?
+            .checked_add(offset)
+            .ok_or("apple-agx: cache pointer overflow")?;
+        arch::clean_dcache_to_poc_range(start, length);
+        Ok(())
+    }
+
+    /// # Safety
+    /// The selected field is an initialized, naturally aligned shared U32
+    /// atomic owned by this CPU producer, with no conflicting non-atomic lease.
+    pub(crate) unsafe fn store_u32(
+        &self,
+        allocation: &Allocation,
+        offset: usize,
+        value: u32,
+    ) -> Result<(), &'static str> {
+        if offset
+            .checked_add(4)
+            .is_none_or(|end| end > allocation.length)
+        {
+            return Err("apple-agx: atomic store outside allocation");
+        }
+        let start = self
+            .cpu_address(allocation)?
+            .checked_add(offset)
+            .filter(|pointer| pointer.is_multiple_of(4))
+            .ok_or("apple-agx: invalid atomic store address")?;
+        unsafe { &*(start as *const core::sync::atomic::AtomicU32) }
+            .store(value, Ordering::Release);
+        Ok(())
     }
 
     /// # Safety
@@ -155,7 +267,11 @@ impl FirmwareHeap {
         }];
         // SAFETY: owner is retained below without further fallible allocation;
         // map_firmware preflights the whole range before writing any leaf PTE.
-        unsafe { uat.map_firmware(self.next_gpu, &span, self.protection) }?;
+        if self.work_vm {
+            unsafe { uat.map_work_lower(self.next_gpu, &span, self.protection) }?;
+        } else {
+            unsafe { uat.map_firmware(self.next_gpu, &span, self.protection) }?;
+        }
         let gpu = self.next_gpu;
         self.slabs.push(Slab {
             pages: backing,

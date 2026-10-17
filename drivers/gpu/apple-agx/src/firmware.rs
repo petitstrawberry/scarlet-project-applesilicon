@@ -22,6 +22,12 @@ struct Channel {
     state: Allocation,
     ring: Allocation,
 }
+
+pub(crate) struct PipeSlot {
+    channel: usize,
+    write: u32,
+    next: u32,
+}
 impl Channel {
     fn binding(&self) -> ChannelInfo {
         ChannelInfo {
@@ -50,6 +56,7 @@ pub struct FirmwareMemory {
     log_payload: Option<Allocation>,
     prepared: Option<PreparedInitData>,
     state: BuildState,
+    stats: [u64; 3],
 }
 
 impl FirmwareMemory {
@@ -81,6 +88,7 @@ impl FirmwareMemory {
             log_payload: None,
             prepared: None,
             state: BuildState::Empty,
+            stats: [0; 3],
         })
     }
 
@@ -279,6 +287,7 @@ impl FirmwareMemory {
             timestamp_area: initdata::TIMESTAMP_AREA,
             ttbs_physical,
         };
+        self.stats = [aux[1], aux[2], aux[3]];
         let io = unsafe { map_mmio(uat) }?;
         let [init_bytes, runtime_bytes, a_bytes, b_bytes, globals_bytes] = unsafe {
             self.private
@@ -377,6 +386,87 @@ impl FirmwareMemory {
             return Err("apple-agx: firmware halted");
         }
         Ok(())
+    }
+
+    pub(crate) fn stats(&self) -> [u64; 3] {
+        self.stats
+    }
+
+    /// Reserve before publishing a workqueue producer. The Bootstrap mutex
+    /// excludes other AP producers through the corresponding publish call.
+    pub(crate) fn reserve_pipe(
+        &self,
+        priority: u8,
+        pipe: agx_submit_wire::queue::Pipe,
+    ) -> Result<PipeSlot, &'static str> {
+        if priority >= 4 {
+            return Err("apple-agx: invalid pipe priority");
+        }
+        let index = priority as usize * 3 + pipe as usize;
+        self.reserve_channel(index)
+    }
+
+    fn reserve_channel(&self, index: usize) -> Result<PipeSlot, &'static str> {
+        self.check_running()?;
+        if index > 12 {
+            return Err("apple-agx: invalid TX channel");
+        }
+        let channel = &self.channels[index];
+        let read = unsafe { self.shared.load_u32(&channel.state, 0) }?;
+        let write = unsafe { self.shared.load_u32(&channel.state, 0x20) }?;
+        if read >= 0x100 || write >= 0x100 {
+            return Err("apple-agx: corrupted pipe cursors");
+        }
+        let next = (write + 1) % 0x100;
+        if next == read {
+            return Err("apple-agx: pipe ring is full");
+        }
+        Ok(PipeSlot {
+            channel: index,
+            write,
+            next,
+        })
+    }
+
+    /// m1n1 e132477 fw/agx/channels.py DC_UpdateIdleTS: opcode 0x23,
+    /// followed by 0x2c zero bytes for both supported G13 firmware versions.
+    pub(crate) fn update_idle_timestamp(&mut self) -> Result<(), &'static str> {
+        let slot = self.reserve_channel(12)?;
+        let channel = &self.channels[12];
+        let offset = slot.write as usize * 0x30;
+        let bytes = unsafe { self.private.bytes_mut_range(&channel.ring, offset, 0x30) }?;
+        bytes.fill(0);
+        bytes[..4].copy_from_slice(&0x23u32.to_le_bytes());
+        unsafe { self.private.clean_range(&channel.ring, offset, 0x30) }?;
+        arch::io_wmb();
+        unsafe { self.shared.store_u32(&channel.state, 0x20, slot.next) }
+    }
+
+    pub(crate) fn publish_pipe(
+        &mut self,
+        slot: PipeSlot,
+        message: agx_submit_wire::queue::RunQueue,
+    ) -> Result<(), &'static str> {
+        self.check_running()?;
+        if message.pipe as usize != slot.channel % 3 {
+            return Err("apple-agx: pipe message mismatch");
+        }
+        let channel = &self.channels[slot.channel];
+        if unsafe { self.shared.load_u32(&channel.state, 0x20) }? != slot.write {
+            return Err("apple-agx: pipe reservation no longer owned");
+        }
+        let offset = slot.write as usize * agx_submit_wire::queue::RUN_MESSAGE_SIZE;
+        // This reserved TX slot is AP-owned until the producer update. The
+        // firmware may read other slots, but never writes TX payload storage.
+        let bytes = unsafe { self.private.bytes_mut_range(&channel.ring, offset, 0x30) }?;
+        message
+            .encode(bytes)
+            .map_err(|_| "apple-agx: invalid RunQueue message")?;
+        unsafe { self.private.clean_range(&channel.ring, offset, 0x30) }?;
+        arch::io_wmb();
+        // Coherent shared cursor: do not clean a cache line containing a
+        // firmware-owned read pointer after this Release store.
+        unsafe { self.shared.store_u32(&channel.state, 0x20, slot.next) }
     }
 }
 

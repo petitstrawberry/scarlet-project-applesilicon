@@ -86,6 +86,8 @@ pub struct Bootstrap {
     ttbs_physical: u64,
     state: State,
     rx: crate::service::RxService,
+    compat: FirmwareCompat,
+    probe: Option<crate::probe::ProbeStorage>,
 }
 
 impl Bootstrap {
@@ -115,6 +117,8 @@ impl Bootstrap {
             ttbs_physical: regions.ttbs().address,
             state: State::Prepared,
             rx: crate::service::RxService::new(compat),
+            compat,
+            probe: None,
         })
     }
     pub const fn state(&self) -> State {
@@ -127,30 +131,105 @@ impl Bootstrap {
         if self.state != State::FirmwareInitialized {
             return Err("apple-agx: firmware service before initialization");
         }
-        if self.rtkit.is_crashed() {
-            return Err("apple-agx: RTKit crashed");
+        service_parts(&self.rtkit, &self.memory, &mut self.rx, &self.asc)
+    }
+
+    /// Execute a genuine, shader-free CDM termination and require its CPU
+    /// completion stamp. This alone never enables SGFX rendering or QUEUE.
+    /// # Safety
+    /// The Bootstrap is retained globally and exclusively owns execution VM 1
+    /// and event slot 0. On failure do not free or reuse any execution storage.
+    pub unsafe fn probe_execution(&mut self) -> Result<(), &'static str> {
+        if self.state != State::FirmwareInitialized || self.probe.is_some() {
+            return Err("apple-agx: execution probe in invalid state");
         }
-        self.memory.check_running()?;
-        for _ in 0..16 {
-            let mut message = RtkitMessage { ep: 0, msg: 0 };
-            if !self.rtkit.recv(&mut message)? {
-                break;
+        let firmware = match self.compat {
+            FirmwareCompat::V12_3 => agx_submit_wire::Firmware::V12_3,
+            FirmwareCompat::V13_5 => agx_submit_wire::Firmware::V13_5,
+        };
+        // Retain the empty owner before the first fallible mapping operation.
+        self.probe = Some(crate::probe::ProbeStorage::new()?);
+        {
+            let mut uat = self.uat.lock();
+            uat.prepare_work_context()?;
+            unsafe {
+                self.probe
+                    .as_mut()
+                    .ok_or("apple-agx: probe owner missing")?
+                    .allocate(&mut uat, firmware)
+            }?;
+            unsafe { uat.publish_work_context() }?;
+        }
+        let storage = self
+            .probe
+            .as_mut()
+            .ok_or("apple-agx: probe owner missing")?;
+        let memory = unsafe { storage.memory() }?;
+        let config = crate::job_compute::ProbeConfig {
+            firmware,
+            vm_slot: crate::probe::VM_SLOT,
+            event_slot: 0,
+            generation: 1,
+            stats_compute: self.memory.stats()[2],
+            usc_base: crate::probe::USC_BASE,
+        };
+        let mut probe = unsafe { crate::job_compute::prepare_terminating_probe(memory, config) }
+            .map_err(|_| "apple-agx: execution probe encoding failed")?;
+        for (pointer, length) in probe.dirty_ranges() {
+            scarlet::arch::clean_dcache_to_poc_range(pointer, length);
+        }
+        scarlet::arch::io_wmb();
+        let slot = self
+            .memory
+            .reserve_pipe(0, agx_submit_wire::queue::Pipe::Compute)?;
+        let message = unsafe { probe.publish() }
+            .map_err(|_| "apple-agx: probe workqueue publication failed")?;
+        if let Err(error) = self.memory.publish_pipe(slot, message) {
+            probe.fail();
+            return Err(error);
+        }
+        let bell = Message::pipe(0, agx_firmware::Pipe::Compute)
+            .map_err(|_| "apple-agx: invalid compute doorbell")?;
+        if self
+            .rtkit
+            .send(&RtkitMessage {
+                ep: bell.endpoint(),
+                msg: bell.payload(),
+            })
+            .is_err()
+        {
+            probe.fail();
+            return Err("apple-agx: execution probe doorbell failed");
+        }
+        scarlet::println!(
+            "[apple-agx] submitted CDM termination on VM 1, awaiting real stamp 0x100"
+        );
+        let start = time::current_time();
+        let mut spins = 100_000_000u32;
+        loop {
+            if let Err(error) = service_parts(&self.rtkit, &self.memory, &mut self.rx, &self.asc) {
+                probe.fail();
+                return Err(error);
             }
-            if message.ep != ENDPOINT_FIRMWARE || message.msg != RX_NOTIFICATION {
-                return Err("apple-agx: unexpected application message");
+            match probe.poll() {
+                Ok(Some(retired)) => {
+                    scarlet::println!("[apple-agx] GPU CDM completed: {:?}", retired);
+                    storage.completed = true;
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    probe.fail();
+                    return Err("apple-agx: corrupt execution completion state");
+                }
             }
+            if time::current_time().wrapping_sub(start) >= 5_000_000 || spins == 0 {
+                probe.fail();
+                return Err("apple-agx: GPU execution probe timed out; resident records retained");
+            }
+            spins -= 1;
+            core::hint::spin_loop();
         }
-        let report = self
-            .rx
-            .pump(&self.memory, &mut EventSink, 64)
-            .map_err(|_| "apple-agx: invalid firmware RX channel state")?;
-        if report.recovery_required {
-            return Err("apple-agx: firmware reported fault or timeout");
-        }
-        if report.growth_requests != 0 {
-            return Err("apple-agx: unhandled firmware TVB growth request");
-        }
-        Ok(report.pending || self.asc.can_recv())
     }
 
     /// # Safety
@@ -214,6 +293,11 @@ impl Bootstrap {
                 return Err("apple-agx: RTKit crashed during initialization");
             }
             if self.memory.initialization_consumed()? {
+                self.memory.update_idle_timestamp()?;
+                self.send(
+                    Message::doorbell(DOORBELL_DEVICE_CONTROL)
+                        .map_err(|_| "apple-agx: invalid idle timestamp doorbell")?,
+                )?;
                 return Ok(());
             }
             if time::current_time().wrapping_sub(start) >= 1_000_000 || spins_left == 0 {
@@ -235,6 +319,37 @@ impl Bootstrap {
             msg: message.payload(),
         })
     }
+}
+
+fn service_parts(
+    rtkit: &AppleRtkit,
+    memory: &FirmwareMemory,
+    rx: &mut crate::service::RxService,
+    asc: &AppleAsc,
+) -> Result<bool, &'static str> {
+    if rtkit.is_crashed() {
+        return Err("apple-agx: RTKit crashed");
+    }
+    memory.check_running()?;
+    for _ in 0..16 {
+        let mut message = RtkitMessage { ep: 0, msg: 0 };
+        if !rtkit.recv(&mut message)? {
+            break;
+        }
+        if message.ep != ENDPOINT_FIRMWARE || message.msg != RX_NOTIFICATION {
+            return Err("apple-agx: unexpected application message");
+        }
+    }
+    let report = rx
+        .pump(memory, &mut EventSink, 64)
+        .map_err(|_| "apple-agx: invalid firmware RX channel state")?;
+    if report.recovery_required {
+        return Err("apple-agx: firmware reported fault or timeout");
+    }
+    if report.growth_requests != 0 {
+        return Err("apple-agx: unhandled firmware TVB growth request");
+    }
+    Ok(report.pending || asc.can_recv())
 }
 
 struct EventSink;

@@ -105,6 +105,25 @@ pub fn encode_info(
     Ok(info_size(firmware))
 }
 
+/// Initialize an EMPTY notifier list before firmware can access it.
+///
+/// m1n1 e132477af421247dbdad654e527ff230c0abfb71 `agx/render.py:142-146`
+/// and `fw/agx/cmdqueue.py:435-441`: first_job=0, last_head=self GPU VA,
+/// unkptr_10=0. Only +8 is a self pointer; this is not two self-linked pointers.
+/// A zero last_head faults when firmware walks `[list+8] -> [+8] -> [head]`.
+/// GPU VA, mapping and backing lifetime belong to the caller. Publish these
+/// resident bytes before the first RunQueue; never reset a live list.
+pub fn initialize_notifier_list(out: &mut [u8], gpu_address: u64) -> Result<(), Error> {
+    crate::GpuRange {
+        address: gpu_address,
+        length: NOTIFIER_LIST_SIZE,
+    }
+    .validate(4)?;
+    let mut w = Writer::zeroed(out, NOTIFIER_LIST_SIZE)?;
+    w.u64(8, gpu_address);
+    Ok(())
+}
+
 pub fn initialize_state(out: &mut [u8], ring_size: u32) -> Result<(), Error> {
     if !(2..=0x10000).contains(&ring_size) {
         return Err(Error::InvalidValue);
@@ -136,6 +155,9 @@ pub fn initialize_notifier(
     let mut w = Writer::zeroed(out, notifier_size(firmware))?;
     w.u64(0, threshold);
     w.u32(8, generation);
+    // Asahi queue/mod.rs Notifier initialization (94fb2334): firmware's
+    // notifier timeout/control field is 0x50, including on firmware 13.5.
+    w.u32(0x10, 0x50);
     if firmware == Firmware::V13_5 {
         w.u64(0xa8, u64::MAX);
     }

@@ -104,7 +104,10 @@ fn probe(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         firmware.regions.pagetables().address,
         firmware.regions.handoff().address
     );
-    let result = unsafe { backend.boot.lock().start(calibration.blobs()) };
+    let result = {
+        let mut boot = backend.boot.lock();
+        unsafe { boot.start(calibration.blobs()) }.and_then(|()| unsafe { boot.probe_execution() })
+    };
     match result {
         Ok(()) => {
             backend.initialized();

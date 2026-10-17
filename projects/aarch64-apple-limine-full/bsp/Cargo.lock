@@ -14,6 +14,10 @@ name = "agx-firmware"
 version = "0.1.0"
 
 [[package]]
+name = "agx-submit-wire"
+version = "0.1.0"
+
+[[package]]
 name = "agx-uat"
 version = "0.1.0"
 
@@ -206,6 +210,7 @@ name = "scarlet-driver-apple-agx"
 version = "0.1.0"
 dependencies = [
  "agx-firmware",
+ "agx-submit-wire",
  "agx-uat",
  "scarlet",
  "scarlet-driver-apple-asc",

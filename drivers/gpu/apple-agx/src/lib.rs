@@ -29,6 +29,13 @@ pub mod firmware;
 pub mod bootstrap;
 
 #[cfg(target_os = "none")]
+pub mod workqueue;
+#[cfg(target_os = "none")]
+pub mod job_compute;
+#[cfg(target_os = "none")]
+mod probe;
+
+#[cfg(target_os = "none")]
 pub mod backend;
 
 #[cfg(any(target_os = "none", test))]

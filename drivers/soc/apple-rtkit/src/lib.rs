@@ -10,6 +10,9 @@
 
 extern crate alloc;
 
+mod deadline;
+mod dma_buffer;
+
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -111,7 +114,7 @@ const RTKIT_OSLOG_ACK: u64 = 3;
 
 const MSG_BUFFER_REQUEST: u64 = 1;
 const MSG_BUFFER_REQUEST_SIZE: u64 = 0x000F_F000_0000_0000;
-const MSG_BUFFER_REQUEST_IOVA: u64 = 0x0000_03FF_FFFF_FFFF;
+const MSG_BUFFER_REQUEST_IOVA: u64 = dma_buffer::ADDRESS_MASK;
 
 /// RTKit powered off state.
 pub const RTKIT_POWER_OFF: u32 = 0x00;
@@ -328,9 +331,13 @@ impl AppleRtkit {
         }
 
         println!("[apple-rtkit] waiting for IOP ON");
+        let deadline = deadline::Deadline::new(time::current_time(), RTKIT_BOOT_TIMEOUT_US);
         loop {
+            let remaining = deadline
+                .remaining(time::current_time())
+                .ok_or("apple-rtkit: timeout waiting for IOP ON")?;
             let msg = self
-                .wait_any_mgmt_msg(RTKIT_BOOT_TIMEOUT_US)
+                .wait_any_mgmt_msg(remaining)
                 .map_err(|_| "apple-rtkit: timeout waiting for IOP ON")?;
             let msg_type = field_get(msg, MGMT_TYPE);
             if msg_type == MGMT_MSG_IOP_PWR_STATE_ACK {
@@ -415,7 +422,8 @@ impl AppleRtkit {
     /// # Returns
     ///
     /// `true` when a message for `endpoint` was returned, or `false` when no
-    /// message is currently available.
+    /// message for that endpoint was returned. Pumps at most one ASC message
+    /// per call, so unrelated endpoint traffic cannot block a caller's deadline.
     pub fn recv_endpoint(
         &self,
         endpoint: u8,
@@ -435,17 +443,16 @@ impl AppleRtkit {
             }
         }
 
-        loop {
-            let mut received = RtkitMessage { ep: 0, msg: 0 };
-            if !self.recv(&mut received)? {
-                return Ok(false);
-            }
-            if received.ep == endpoint {
-                *msg = received;
-                return Ok(true);
-            }
-            self.pending_messages.lock().push_back(received);
+        let mut received = RtkitMessage { ep: 0, msg: 0 };
+        if !self.recv(&mut received)? {
+            return Ok(false);
         }
+        if received.ep == endpoint {
+            *msg = received;
+            return Ok(true);
+        }
+        self.pending_messages.lock().push_back(received);
+        Ok(false)
     }
 
     /// Receive one message for a specific endpoint with a bounded timeout.
@@ -611,8 +618,12 @@ impl AppleRtkit {
     }
 
     fn handle_epmap_sequence(&self) -> Result<(), &'static str> {
+        let deadline = deadline::Deadline::new(time::current_time(), RTKIT_BOOT_TIMEOUT_US);
         loop {
-            let msg = self.wait_mgmt_msg(MGMT_MSG_EPMAP, RTKIT_BOOT_TIMEOUT_US)?;
+            let remaining = deadline
+                .remaining(time::current_time())
+                .ok_or("apple-rtkit: endpoint-map sequence timed out")?;
+            let msg = self.wait_mgmt_msg(MGMT_MSG_EPMAP, remaining)?;
 
             let base = field_get(msg, MGMT_MSG_EPMAP_BASE) as u32;
             let bitmap = field_get(msg, MGMT_MSG_EPMAP_BITMAP);
@@ -902,17 +913,26 @@ impl AppleRtkit {
                 drop(buffers);
                 let size_bytes = (requested_size << 12) as usize;
                 let align = self.dma_alignment();
-                let align_pages = align.div_ceil(scarlet::environment::PAGE_SIZE);
-                let npages = size_bytes.div_ceil(scarlet::environment::PAGE_SIZE);
+                let layout = dma_buffer::layout(size_bytes, align, scarlet::environment::PAGE_SIZE)
+                    .ok_or("apple-rtkit: invalid DMA buffer size or granule")?;
+                let align_pages = layout.align_pages;
+                let npages = layout.pages;
                 let paddr = pmm::alloc_contiguous_pages_aligned(npages, align_pages)
                     .ok_or("apple-rtkit: failed to allocate syslog buffer")?;
                 let virt = vm::phys_to_virt(paddr);
                 unsafe {
-                    core::ptr::write_bytes(virt as *mut u8, 0, size_bytes);
+                    // The remote page includes the entire mapper granule,
+                    // including padding beyond RTKit's 4 KiB request units.
+                    core::ptr::write_bytes(virt as *mut u8, 0, layout.bytes);
                 }
+                // Existing mappers do not guarantee rollback on error. Retain
+                // backing on failure: a partial mapping must never reference
+                // freed/reallocated physical pages.
                 let mapped = self
-                    .map_dma(paddr, size_bytes)
+                    .map_dma(paddr, layout.bytes)
                     .map_err(|_| "apple-rtkit: failed to map syslog buffer")?;
+                let mapped = dma_buffer::wire_address(mapped)
+                    .ok_or("apple-rtkit: DMA buffer address exceeds 44-bit wire field")?;
                 self.syslog_buffers.lock().push(SyslogBuffer {
                     ep: msg.ep,
                     paddr,

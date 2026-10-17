@@ -635,6 +635,10 @@ pub struct AppleDcpGraphics {
     scanout: [ContiguousPages; 2],
     scanout_dva: [u64; 2],
     state: Mutex<DcpState>,
+    // Snapshot getters run under the generic display's IRQ-disabled handoff.
+    // bit0 = last native front, bit1 = imported front, bit2 = surface fault.
+    // Publish only after D589 or a fault; never take the task mutex there.
+    scanout_status: AtomicUsize,
     _rtkit: Arc<AppleRtkit>,
     _dcp_table: Arc<IrqSpinLock<DartPageTable>>,
     _display_table: Arc<IrqSpinLock<DartPageTable>>,
@@ -662,11 +666,12 @@ impl AppleDcpGraphics {
         }
     }
 
-    fn native_replaced(state: &mut DcpState, front: usize) {
+    fn native_replaced(&self, state: &mut DcpState, front: usize) {
         state.front = front;
         if let Some(imports) = &mut state.imported {
             imports.native_replaced();
         }
+        self.scanout_status.store(front, Ordering::Release);
     }
 
     fn present_external_mirror(&self, index: usize) {
@@ -767,9 +772,11 @@ impl GraphicsDevice for AppleDcpGraphics {
     }
 
     fn get_framebuffer_address(&self) -> Result<u64, &'static str> {
-        let state = self.state.lock();
-        Self::check_surface(&state)?;
-        Ok(self.scanout[state.front ^ 1].as_paddr())
+        let status = self.scanout_status.load(Ordering::Acquire);
+        if status & 4 != 0 {
+            return Err("apple-dcp: surface fault retains scanout owners");
+        }
+        Ok(self.scanout[(status & 1) ^ 1].as_paddr())
     }
 
     fn present_framebuffer_region(
@@ -806,9 +813,10 @@ impl GraphicsDevice for AppleDcpGraphics {
         })();
         if let Err(error) = result {
             state.surface_fault = true;
+            self.scanout_status.fetch_or(4, Ordering::Release);
             return Err(error);
         }
-        Self::native_replaced(&mut state, back);
+        self.native_replaced(&mut state, back);
         // Commit the internal panel first. An external link failure can then
         // delay this call once, but cannot leave the visible internal frame
         // permanently behind the compositor's front-buffer state.
@@ -821,16 +829,11 @@ impl GraphicsDevice for AppleDcpGraphics {
     }
 
     fn front_scanout_buffer(&self) -> Option<usize> {
-        let state = self.state.lock();
-        if Self::check_surface(&state).is_err()
-            || state
-                .imported
-                .as_ref()
-                .is_some_and(|imports| imports.has_front())
-        {
+        let status = self.scanout_status.load(Ordering::Acquire);
+        if status & 6 != 0 {
             None
         } else {
-            Some(state.front)
+            Some(status & 1)
         }
     }
 
@@ -890,9 +893,10 @@ impl GraphicsDevice for AppleDcpGraphics {
         })();
         if let Err(error) = result {
             state.surface_fault = true;
+            self.scanout_status.fetch_or(4, Ordering::Release);
             return Err(error);
         }
-        Self::native_replaced(&mut state, index);
+        self.native_replaced(&mut state, index);
         self.present_external_mirror(index);
         Ok(())
     }
@@ -937,11 +941,15 @@ impl GraphicsDevice for AppleDcpGraphics {
         let mut state = self.state.lock();
         Self::check_surface(&state)?;
         let stride = backing.stride();
-        let (index, dva) = state
+        let imports = state
             .imported
             .as_mut()
-            .ok_or("apple-dcp: imported scanout is unavailable")?
-            .prepare(backing, resource.width(), resource.height(), &mut retired)?;
+            .ok_or("apple-dcp: imported scanout is unavailable")?;
+        let prepared = imports.prepare(backing, resource.width(), resource.height(), &mut retired);
+        if prepared.is_err() && imports.faulted {
+            self.scanout_status.fetch_or(4, Ordering::Release);
+        }
+        let (index, dva) = prepared?;
         let destination = state.destination;
         arch::io_wmb();
         let result = (|| {
@@ -960,6 +968,7 @@ impl GraphicsDevice for AppleDcpGraphics {
             // A408 may have reached firmware even when the reply was lost.
             // Keep both owners/mappings and forbid any further surface swaps.
             state.surface_fault = true;
+            self.scanout_status.fetch_or(4, Ordering::Release);
             return Err(error);
         }
         state
@@ -967,6 +976,8 @@ impl GraphicsDevice for AppleDcpGraphics {
             .as_mut()
             .expect("retained imports")
             .completed(index);
+        self.scanout_status
+            .store(state.front | 2, Ordering::Release);
         Ok(())
     }
 
@@ -1327,6 +1338,7 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         config: config.clone(),
         scanout: [scanout0, scanout1],
         scanout_dva,
+        scanout_status: AtomicUsize::new(0),
         state: Mutex::new(DcpState {
             _iboot: iboot,
             iomfb,

@@ -148,6 +148,10 @@ fn single_bgra8_render_packets_use_eight_byte_tilebuffer_samples() {
                 assert_eq!(j.job_params2.eot_usc, 0x2004);
                 assert_eq!(j.job_params3.partial_bg.address.get(), 0x3004);
                 assert_eq!(j.process_empty_tiles, 1);
+                // A load record with only bit 0x400 omits the color clear.
+                // Mesa's BGOBJVALS=0x300, plus G13 main-load bit 0x400.
+                assert_eq!(j.job_params2.isp_bgobjvals, 0x700);
+                assert_eq!(j.job_params3.isp_bgobjvals, 0x300);
                 assert_eq!(j.meta.stamp_value, 0x100);
                 assert_eq!(j.tile_count.get(), 60 * 34);
             }};

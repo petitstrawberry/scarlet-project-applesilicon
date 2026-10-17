@@ -339,7 +339,9 @@ pub fn encode_fragment(
             p.tile_counts = t.tile_counts();
             p.tib_blocks = 4;
             p.isp_bgobjdepth = 0x3f800000;
-            p.isp_bgobjvals = 0x400;
+            // Mesa's no-depth/stencil BGOBJVALS is 0x300. G13's main-load
+            // record additionally sets 0x400 (Asahi queue/render.rs:442-444).
+            p.isp_bgobjvals = 0x700;
             p.unk_3c = 1;
             let p = &mut j.job_params3;
             p.isp_dbias_base.ptr = Le64::new(pass.depth_bias_array);
@@ -357,6 +359,7 @@ pub fn encode_fragment(
             p.unk_partial_eot.address = pass.partial_eot.usc;
             p.partial_eot = p.unk_partial_eot;
             p.isp_bgobjdepth = 0x3f800000;
+            p.isp_bgobjvals = 0x300;
             p.sample_size = 8;
             p.isp_zls_pixels = Le64::new(((pass.height - 1) << 15 | pass.width - 1) as u64);
             j.process_empty_tiles = u32::from(pass.process_empty_tiles);

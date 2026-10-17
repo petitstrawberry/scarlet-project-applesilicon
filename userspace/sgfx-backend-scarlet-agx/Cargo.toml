@@ -6,6 +6,7 @@ license = "GPL-2.0-only"
 description = "Validated native Scarlet AGX discovery and resource transport"
 
 [dependencies]
+agx-submit-wire = { path = "../../shared/agx-submit-wire" }
 sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf42b75489504e1765183d37f6131f54c", default-features = false }
 
 [target.'cfg(target_os = "scarlet")'.dependencies]

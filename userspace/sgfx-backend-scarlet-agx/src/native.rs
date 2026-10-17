@@ -1,4 +1,5 @@
 //! Native resource/transfer transport. No CPU renderer or implicit GPU coherency.
+use agx_submit_wire::native as wire;
 use gpu_raw::{
     Gpu, GpuBufferInfo, GpuCreateBuffer, GpuCreateImage, GpuImageInfo, GpuImageLayout,
     GpuImagePlaneLayout, GpuQueryInfo, commands,
@@ -31,6 +32,13 @@ const _: () = {
     assert!(gpu_raw::GPU_DEVICE_STATE_READY == 1);
     assert!(gpu_raw::GPU_DEVICE_STATE_LOST == 2);
     assert!(gpu_raw::GPU_RESULT_SUCCESS == 0);
+    assert!(gpu_raw::GPU_COMPLETION_PENDING == 0);
+    assert!(gpu_raw::GPU_COMPLETION_COMPLETE == 1);
+    assert!(gpu_raw::GPU_COMPLETION_FAILED == 2);
+    assert!(gpu_raw::GPU_COMPLETION_FAILURE_NONE == 0);
+    assert!(gpu_raw::GPU_COMPLETION_FAILURE_DEVICE_LOST == 1);
+    assert!(gpu_raw::GPU_COMPLETION_FAILURE_ABANDONED == 2);
+    assert!(gpu_raw::GPU_COMPLETION_FAILURE_EXECUTION == 3);
     assert!(gpu_raw::GPU_RESULT_INVALID_ABI == 1);
     assert!(gpu_raw::GPU_RESULT_INVALID_ARGUMENT == 2);
     assert!(gpu_raw::GPU_RESULT_OUT_OF_RESOURCES == 3);
@@ -62,6 +70,9 @@ pub enum Error {
     InvalidSize,
     InvalidMetadata(&'static str),
     Unsupported,
+    UnobservableSubmission(HandleError),
+    AcceptedSubmissionFailed(ValidationError),
+    CompletionFailed(u32),
 }
 impl From<HandleError> for Error {
     fn from(value: HandleError) -> Self {
@@ -159,7 +170,21 @@ impl Device {
     /// Negotiate the exact implemented kernel dialect before creating a context.
     /// Resource-only contexts are valid without a queue capability.
     pub fn create_context(&self, expected_dialect_info: &[u8]) -> Result<Context, Error> {
-        let features = dialect_features(expected_dialect_info)?;
+        dialect_features(expected_dialect_info)?;
+        self.create_context_inner(Some(expected_dialect_info))
+    }
+
+    /// Negotiate the kernel's exact known resource/clear descriptor. Features
+    /// one and three are accepted; all unknown bytes, versions and bits fail.
+    pub fn create_supported_context(&self) -> Result<Context, Error> {
+        self.create_context_inner(None)
+    }
+
+    pub fn create_native_context(&self) -> Result<Context, Error> {
+        self.create_supported_context()
+    }
+
+    fn create_context_inner(&self, expected: Option<&[u8]>) -> Result<Context, Error> {
         let current = self.query_info()?;
         current.admission.require_memory()?;
         if current.backend_id() != BACKEND_ID {
@@ -179,12 +204,20 @@ impl Device {
             || dialect.reserved3 != 0
             || dialect.dialect_index != 0
             || dialect.dialect_token != DIALECT_TOKEN
-            || dialect.dialect_info_len as usize != expected_dialect_info.len()
             || dialect.dialect_info_len as usize > dialect.dialect_info.len()
-            || &dialect.dialect_info[..dialect.dialect_info_len as usize] != expected_dialect_info
         {
             return Err(Error::InvalidMetadata("AGX dialect query"));
         }
+        let descriptor = &dialect.dialect_info[..dialect.dialect_info_len as usize];
+        let features = dialect_features(descriptor)?;
+        if expected.is_some_and(|expected| expected != descriptor) {
+            return Err(Error::InvalidMetadata("unexpected AGX dialect descriptor"));
+        }
+        let clear = policy::admit_gpu_clear(
+            features,
+            current.admission.reported_execution_support(),
+            current.admission.reported_command_limit(),
+        )?;
         let mut request = gpu_raw::GpuCreateContext::new(0, DIALECT_TOKEN);
         // SAFETY: Exact initialized create record, exclusively borrowed until return.
         unsafe {
@@ -216,7 +249,13 @@ impl Device {
         {
             return Err(Error::InvalidMetadata("AGX context query"));
         }
+        let queue = if clear {
+            Some(NativeQueue::create(&handle)?)
+        } else {
+            None
+        };
         Ok(Context {
+            queue,
             handle,
             support: current.admission.reported_execution_support(),
             features,
@@ -410,14 +449,171 @@ impl Device {
     }
 }
 
+/// One real, context-owned queue for the single implemented bounded command.
+/// Creation/query occur once on context admission, never during a clear.
+struct NativeQueue {
+    handle: Handle,
+}
+impl NativeQueue {
+    fn create(context: &Handle) -> Result<Self, Error> {
+        let mut request = gpu_raw::GpuCreateQueue::new();
+        // SAFETY: Initialized exact queue creation record for this owned context.
+        unsafe { context.control(commands::GPU_CREATE_QUEUE, &mut request as *mut _ as usize) }?;
+        let handle = adopt_success(request.result, request.queue_handle)?;
+        validate_response(request.abi_version, request.result)?;
+        if request.flags != 0
+            || request.reserved != 0
+            || request.reserved2 != 0
+            || request.max_opaque_command_size != wire::CLEAR_PACKET_SIZE as u32
+        {
+            return Err(Error::InvalidMetadata("AGX clear queue creation"));
+        }
+        let mut info = gpu_raw::GpuQueueInfo::new();
+        // SAFETY: Initialized exact query record for the newly owned queue.
+        unsafe { handle.control(commands::GPU_QUEUE_QUERY, &mut info as *mut _ as usize) }?;
+        validate_response(info.abi_version, info.result)?;
+        if info.reserved != 0
+            || info.reserved2 != 0
+            || info.max_opaque_command_size != request.max_opaque_command_size
+        {
+            return Err(Error::InvalidMetadata("AGX clear queue query"));
+        }
+        let mut asynchronous = gpu_raw::GpuQueueAsyncInfo::new();
+        // SAFETY: Exact official async capability query, not inferred from QUEUE.
+        unsafe {
+            handle.control(
+                commands::GPU_QUEUE_QUERY_ASYNC,
+                &mut asynchronous as *mut _ as usize,
+            )
+        }?;
+        validate_response(asynchronous.abi_version, asynchronous.result)?;
+        if asynchronous.reserved != 0
+            || asynchronous.reserved2 != 0
+            || asynchronous.max_pending_submissions != 1
+            || asynchronous.max_opaque_command_size != wire::CLEAR_PACKET_SIZE as u32
+        {
+            return Err(Error::InvalidMetadata(
+                "AGX independently owned async queue admission",
+            ));
+        }
+        Ok(Self { handle })
+    }
+
+    fn submit(&self, bytes: &[u8; wire::CLEAR_PACKET_SIZE]) -> Result<(), Error> {
+        let mut request = gpu_raw::GpuQueueSubmitAsync::new(bytes)?;
+        // SAFETY: The stack packet remains borrowed until the kernel has copied
+        // it into an owned GpuSubmission. The independently driven kernel worker
+        // retains physical backing even if response copy or observation fails.
+        unsafe {
+            self.handle.control(
+                commands::GPU_QUEUE_SUBMIT_ASYNC,
+                &mut request as *mut _ as usize,
+            )
+        }
+        .map_err(Error::UnobservableSubmission)?;
+        // Adopt accepted authority before validating any other response fields.
+        // accepted==1 transfers ownership even on failure and with handle zero.
+        let completion = if request.accepted == 1 {
+            Some(Completion {
+                handle: adopt_transferred(request.completion_handle).map_err(
+                    |error| match error {
+                        Error::Native(error) => Error::UnobservableSubmission(error),
+                        error => error,
+                    },
+                )?,
+            })
+        } else {
+            None
+        };
+        let response = policy::validate_async_reply(
+            policy::AsyncReplyView {
+                result: request.result,
+                flags: request.flags,
+                reserved: request.reserved,
+                reserved2: request.reserved2,
+                command_ptr: request.command_ptr,
+                command_size: request.command_size,
+                completion_handle: request.completion_handle,
+                accepted: request.accepted,
+            },
+            bytes.as_ptr() as usize as u64,
+            wire::CLEAR_PACKET_SIZE as u32,
+        );
+        let admission = validate_response(request.abi_version, request.result);
+        if let Some(completion) = completion {
+            // An accepted failing or malformed response is still observed until
+            // terminal status when possible; closing the observer never cancels
+            // or releases the kernel worker's retained submission/backing.
+            let terminal = completion.wait_terminal();
+            response?;
+            terminal?;
+            admission.map_err(Error::AcceptedSubmissionFailed)?;
+            Ok(())
+        } else {
+            response?;
+            admission?;
+            Err(Error::InvalidMetadata(
+                "unaccepted async submission reported success",
+            ))
+        }
+    }
+}
+
+/// Read-only observation authority. Drop closes only this handle; the kernel
+/// worker independently retains every accepted physical resource owner.
+struct Completion {
+    handle: Handle,
+}
+impl Completion {
+    fn wait_terminal(&self) -> Result<(), Error> {
+        loop {
+            let mut info = gpu_raw::GpuCompletionInfo::new();
+            // SAFETY: Exact official completion query for this owned capability.
+            unsafe {
+                self.handle
+                    .control(commands::GPU_COMPLETION_QUERY, &mut info as *mut _ as usize)
+            }
+            .map_err(Error::UnobservableSubmission)?;
+            validate_response(info.abi_version, info.result)
+                .map_err(Error::AcceptedSubmissionFailed)?;
+            match policy::validate_completion(
+                info.state,
+                info.failure,
+                info.reserved,
+                info.reserved2,
+            )? {
+                policy::CompletionObservation::Complete => return Ok(()),
+                policy::CompletionObservation::Failed(failure) => {
+                    return Err(Error::CompletionFailed(failure));
+                }
+                policy::CompletionObservation::Pending => {}
+            }
+            // No spin, allocation or queue driving by the caller. Readability
+            // signals both success and failure; every wake is followed by query.
+            // Periodic re-query also tolerates a missed readiness notification.
+            use scarlet_os::poll::{self, POLLIN, POLLNVAL, PollHandle};
+            let mut handles = [PollHandle::new(self.handle.as_raw() as u32, POLLIN)];
+            poll::poll(&mut handles, 1_000_000_000)
+                .map_err(|code| Error::UnobservableSubmission(HandleError::SystemError(code)))?;
+            if handles[0].revents & POLLNVAL != 0 {
+                return Err(Error::UnobservableSubmission(HandleError::InvalidHandle));
+            }
+        }
+    }
+}
+
 /// A successful native create transfers ownership even when handle zero is
 /// returned. Never treat zero as a sentinel or adopt a failure's handle field.
 fn adopt_success(result: u32, raw: u32) -> Result<Handle, Error> {
     validate_response(gpu_raw::GPU_ABI_VERSION, result)?;
+    adopt_transferred(raw)
+}
+
+fn adopt_transferred(raw: u32) -> Result<Handle, Error> {
     let raw =
         i32::try_from(raw).map_err(|_| Error::InvalidMetadata("child handle is out of range"))?;
-    // SAFETY: the successful native create just transferred this child exactly
-    // once. Handle::from_raw consumes it on every return path.
+    // SAFETY: A successful create or accepted async response transferred this
+    // child exactly once. Handle::from_raw consumes it on every return path.
     Ok(unsafe { Handle::from_raw(raw) }?)
 }
 
@@ -457,6 +653,9 @@ fn validate_layout(layout: &GpuImageLayout, allocation_size: u64) -> Result<(), 
 /// Owns a dialect-negotiated native context. The kernel context owns attachment
 /// references until explicit detachment or context destruction.
 pub struct Context {
+    // Queue child drops before its context handle. Both native owners are
+    // resident across every synchronous call; no queue creation occurs on clear.
+    queue: Option<NativeQueue>,
     handle: Handle,
     support: u32,
     features: u64,
@@ -469,6 +668,48 @@ impl Context {
 
     pub const fn supports_image_readback(&self) -> bool {
         self.features & 1 != 0 && self.support & gpu_raw::GPU_EXECUTION_SUPPORT_IMAGE_READBACK != 0
+    }
+
+    pub const fn supports_gpu_clear(&self) -> bool {
+        self.features & wire::GPU_CLEAR_JOB != 0
+            && self.support & gpu_raw::GPU_EXECUTION_SUPPORT_QUEUE != 0
+            && self.queue.is_some()
+    }
+
+    pub const fn supports_clear(&self) -> bool {
+        self.supports_gpu_clear()
+    }
+
+    /// Enqueue one full-image clear as an independently owned kernel submission,
+    /// then wait on its read-only completion. Only observed retirement succeeds;
+    /// failure does not certify quiescence or release kernel-retained backing.
+    pub fn clear_bgra(&self, image: &Image, rect: PixelRect, rgba: [f32; 4]) -> Result<(), Error> {
+        if !self.supports_gpu_clear() {
+            return Err(Error::Unsupported);
+        }
+        if image.info.usage & gpu_raw::GPU_IMAGE_USAGE_TRANSFER_DST == 0 {
+            return Err(Error::Unsupported);
+        }
+        let command = wire::ClearCommand {
+            image_token: image.token(),
+            rect: wire::ClearRect {
+                x: rect.x(),
+                y: rect.y(),
+                width: rect.width(),
+                height: rect.height(),
+            },
+            rgba,
+        };
+        command
+            .validate_extent(image.width(), image.height())
+            .map_err(|_| Error::InvalidMetadata("AGX clear bounds/color"))?;
+        let mut bytes = [0u8; wire::CLEAR_PACKET_SIZE];
+        wire::encode_clear(&mut bytes, command)
+            .map_err(|_| Error::InvalidMetadata("AGX clear packet"))?;
+        self.queue
+            .as_ref()
+            .ok_or(Error::Unsupported)?
+            .submit(&bytes)
     }
 
     pub fn as_handle(&self) -> &Handle {

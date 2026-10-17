@@ -1,11 +1,12 @@
 //! Syscall-free admission and transfer preflight used by the native transport.
 //! These are scalar views, never alternate native wire records or GPU commands.
 use crate::PixelRect;
+use agx_submit_wire::native as wire;
 
-pub const BACKEND_ID: &[u8] = b"scarlet-agx-g13g";
-pub const DIALECT_TOKEN: u64 = 0x4147_5800_0000_0001;
+pub const BACKEND_ID: &[u8] = wire::KERNEL_ID;
+pub use wire::DIALECT_TOKEN;
 /// AGX resource/linear-transfer dialect v1, without GPU rendering commands.
-pub const TRANSFER_DIALECT_INFO: [u8; 16] = *b"AGX1\x01\0\0\0\x01\0\0\0\0\0\0\0";
+pub const TRANSFER_DIALECT_INFO: [u8; 16] = wire::descriptor(wire::LINEAR_BGRA_TRANSFER);
 pub const MAX_IMAGE_TRANSFER_BYTES: u32 = 64 * 1024 * 1024;
 pub const MAX_BUFFER_TRANSFER_BYTES: u32 = 64 * 1024 * 1024;
 pub const BGRA8_FORMAT: u32 = 1;
@@ -17,23 +18,95 @@ pub enum PolicyError {
     InvalidMetadata(&'static str),
 }
 
-pub fn dialect_features(bytes: &[u8]) -> Result<u64, PolicyError> {
-    if bytes.len() != 16 || &bytes[..4] != b"AGX1" || bytes[4..8] != 1u32.to_le_bytes() {
+/// Scalar fields of an async admission response, not an alternate wire record.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncReplyView {
+    pub result: u32,
+    pub flags: u32,
+    pub reserved: u32,
+    pub reserved2: u32,
+    pub command_ptr: u64,
+    pub command_size: u32,
+    pub completion_handle: u32,
+    pub accepted: u32,
+}
+
+/// Acceptance, not a handle sentinel or result code, transfers the completion.
+pub fn validate_async_reply(
+    reply: AsyncReplyView,
+    source: u64,
+    size: u32,
+) -> Result<bool, PolicyError> {
+    if reply.flags != 0
+        || reply.reserved != 0
+        || reply.reserved2 != 0
+        || reply.command_ptr != source
+        || reply.command_size != size
+    {
+        return Err(PolicyError::InvalidMetadata("AGX async submission echo"));
+    }
+    match reply.accepted {
+        0 if reply.completion_handle == 0 && reply.result != 0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(PolicyError::InvalidMetadata(
+            "AGX async submission acceptance",
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionObservation {
+    Pending,
+    Complete,
+    Failed(u32),
+}
+
+pub fn validate_completion(
+    state: u32,
+    failure: u32,
+    reserved: u32,
+    reserved2: u32,
+) -> Result<CompletionObservation, PolicyError> {
+    if reserved != 0 || reserved2 != 0 {
         return Err(PolicyError::InvalidMetadata(
-            "AGX dialect descriptor version",
+            "AGX completion reserved fields",
         ));
     }
-    let features = u64::from_le_bytes(
-        bytes[8..16]
-            .try_into()
-            .map_err(|_| PolicyError::InvalidSize)?,
-    );
-    if features & 1 == 0 || features & !3 != 0 {
+    match (state, failure) {
+        (0, 0) => Ok(CompletionObservation::Pending),
+        (1, 0) => Ok(CompletionObservation::Complete),
+        (2, 1..=3) => Ok(CompletionObservation::Failed(failure)),
+        _ => Err(PolicyError::InvalidMetadata("AGX completion state/failure")),
+    }
+}
+
+pub fn dialect_features(bytes: &[u8]) -> Result<u64, PolicyError> {
+    let features = wire::parse_descriptor(bytes)
+        .map_err(|_| PolicyError::InvalidMetadata("AGX dialect descriptor"))?;
+    if features & wire::LINEAR_BGRA_TRANSFER == 0 {
         return Err(PolicyError::InvalidMetadata(
             "AGX dialect descriptor features",
         ));
     }
     Ok(features)
+}
+
+/// Admit this sole implemented queue operation only with the negotiated GPU
+/// feature and the actual native queue bit/transport size. No SGFX cap is set.
+pub fn admit_gpu_clear(
+    features: u64,
+    support: u32,
+    command_limit: u32,
+) -> Result<bool, PolicyError> {
+    if features & wire::GPU_CLEAR_JOB == 0 {
+        return Ok(false);
+    }
+    if support & crate::validation::QUEUE == 0 || command_limit != wire::CLEAR_PACKET_SIZE as u32 {
+        return Err(PolicyError::InvalidMetadata(
+            "AGX clear feature without matching native queue",
+        ));
+    }
+    Ok(true)
 }
 
 /// Relevant immutable scalar fields of the native image and first plane.
@@ -153,6 +226,68 @@ pub fn validate_buffer_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn async_acceptance_owns_handle_zero_even_on_admission_failure() {
+        let mut reply = AsyncReplyView {
+            result: 0,
+            flags: 0,
+            reserved: 0,
+            reserved2: 0,
+            command_ptr: 0x1000,
+            command_size: 64,
+            completion_handle: 0,
+            accepted: 1,
+        };
+        assert_eq!(validate_async_reply(reply, 0x1000, 64), Ok(true));
+        reply.result = 6;
+        assert_eq!(validate_async_reply(reply, 0x1000, 64), Ok(true));
+        reply.accepted = 0;
+        assert_eq!(validate_async_reply(reply, 0x1000, 64), Ok(false));
+        reply.result = 0;
+        assert!(validate_async_reply(reply, 0x1000, 64).is_err());
+        reply.result = 6;
+        reply.completion_handle = 7;
+        assert!(validate_async_reply(reply, 0x1000, 64).is_err());
+        reply.accepted = 2;
+        assert!(validate_async_reply(reply, 0x1000, 64).is_err());
+        reply.accepted = 1;
+        reply.command_ptr += 1;
+        assert!(validate_async_reply(reply, 0x1000, 64).is_err());
+    }
+
+    #[test]
+    fn only_terminal_success_with_no_failure_certifies_retirement() {
+        assert_eq!(
+            validate_completion(0, 0, 0, 0),
+            Ok(CompletionObservation::Pending)
+        );
+        assert_eq!(
+            validate_completion(1, 0, 0, 0),
+            Ok(CompletionObservation::Complete)
+        );
+        for failure in 1..=3 {
+            assert_eq!(
+                validate_completion(2, failure, 0, 0),
+                Ok(CompletionObservation::Failed(failure))
+            );
+            assert!(validate_completion(0, failure, 0, 0).is_err());
+            assert!(validate_completion(1, failure, 0, 0).is_err());
+        }
+        assert!(validate_completion(2, 0, 0, 0).is_err());
+        assert!(validate_completion(2, 4, 0, 0).is_err());
+        assert!(validate_completion(1, 0, 1, 0).is_err());
+        assert!(validate_completion(9, 0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn clear_requires_actual_queue_admission_and_exact_bounded_packet_limit() {
+        assert_eq!(admit_gpu_clear(1, 0, 0), Ok(false));
+        assert!(admit_gpu_clear(3, 0, 0).is_err());
+        assert!(admit_gpu_clear(3, crate::validation::QUEUE, 63).is_err());
+        assert!(admit_gpu_clear(3, crate::validation::QUEUE, 65).is_err());
+        assert_eq!(admit_gpu_clear(3, crate::validation::QUEUE, 64), Ok(true));
+    }
 
     #[test]
     fn dialect_descriptor_is_exact_and_rejects_unknown_version_or_features() {

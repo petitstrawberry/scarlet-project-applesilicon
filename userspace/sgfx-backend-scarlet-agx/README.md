@@ -1,0 +1,176 @@
+# Native AGX transport sidecar
+
+This is a library for the parent's SGFX plugin, not a cdylib or a plugin table.
+It implements native device discovery, response validation, owning resource
+allocation and syscall-free AIL BGRA8 layout/transfers. It has no
+rendering/clear/draw implementation, command dialect, firmware interface,
+CPU renderer, or SGFX capability advertisement.
+
+Dependencies are pinned to Scarlet `ca2145bdbae8f3dd0548d04de04724331492c898`
+and sgfx-core `040dbb5cf42b75489504e1765183d37f6131f54c`.
+
+## Parent integration
+
+On `target_os = "scarlet"`, use:
+
+- `Device::probe(path, expected_backend_id)` to inspect a validated snapshot,
+  including unavailable/lost state. The parent supplies its actual kernel
+  identity; this library invents neither an AGX ID nor a hardware-info schema.
+- `Device::open(path, expected_backend_id)` to own a connection to a ready,
+  exact-match backend. A ready memory-only backend needs no queue or dialect.
+- `Device::query_info()` to refresh state against the initial identity.
+- `Device::allocate_buffer(byte_len, cpu_visible)` for a real native allocation.
+- `Device::allocate_bgra_image(extent)` for a real single-level BGRA8 allocation
+  with transfer-source/destination usage. It requests neither rendering nor
+  presentation. Backend-selected layout and modifier remain unchanged.
+
+Both allocation methods re-query readiness/memory support, then perform real
+generic controls. Explicit native results, ABI versions, echoed descriptors,
+tokens, allocation bounds and follow-up metadata are checked. Successful child
+handles are owned before further validation, so metadata failures close them.
+Handle zero is valid. Buffer/image handles close through Scarlet's RAII owner;
+they are independent of this userspace connection's lifetime.
+
+`Admission` describes native state only. Its reported queue limit and kernel
+support bits are not SGFX rendering capabilities or approval of any dialect.
+The parent must keep rendering, presentation, depth, programmable graphics and
+async SGFX bits clear until it implements those paths. Image allocation alone
+does not establish upload/readback support. Upload/readback are intentionally
+absent from the native transport: those generic controls require a real native
+context, which requires an implemented execution dialect. This sidecar does
+not fabricate one. The pure layout helper below handles byte storage directly
+when the owner already has a matching mapping and CPU-access authority.
+
+Host builds contain pure validation, layout/transfers and SGFX types. Native calls,
+including handle destruction, are compiled exclusively for Scarlet. Device
+identity checks reject oversized lengths before slicing; they never use the
+gpu-raw accessors that clamp malformed lengths. Unknown result/state/support
+values fail closed against the pinned ABI. Native compile-time assertions tie
+the pure validator's constants to gpu-raw.
+
+The native wrapper adds no userspace collections or resource-payload copies.
+Only fixed-size query/request records are moved. The pinned native `Gpu::open`
+path does allocate a temporary NUL-terminated filename, and handle adoption
+performs object-info queries. Resource backing allocation occurs in the kernel.
+The pure transfer helper makes one direct scatter/gather of pixel bytes with
+no staging buffer or allocation. This makes no claim of zero kernel allocation
+or zero copying in a future submission path. Neither module maps buffers or
+establishes CPU/device coherency.
+
+## BGRA8 layout and SGFX upload preparation
+
+`layout::Bgra8Layout` specializes pinned Mesa AIL for uncompressed BGRA8,
+one level, one layer and one sample. Its writable-image allocation is aligned
+to 16 KiB; its level end is aligned to 128 bytes. It supports:
+
+- `Tiling::Gpu`: AIL_TILING_GPU, with 64×64 BGRA8 tiles and the small-image
+  power-of-two rule.
+- `Tiling::Twiddled`: AIL_TILING_TWIDDLED, with power-of-two allocation and
+  square Morton tiles along the image's major axis.
+
+The two modes are distinct. The helper must not be applied to a native image
+merely because it is BGRA8. The parent must establish the exact tiling and
+layout contract; native image modifiers are neither guessed nor replaced.
+Compressed images, multisampling, additional mip levels and array layers are
+outside this helper's implemented subset. The 16384-pixel dimension bound is
+from AIL's bit-spreading range, not a device capability claim.
+
+Integration for a borrowed SGFX `TextureWrite`:
+
+```rust
+let layout = Bgra8Layout::new(extent, Tiling::Gpu)?;
+let plan = layout.preflight_write(&write)?;
+// Before batch execution, also check backing size/layout/identity and every
+// other command. The owner must provide quiescent, CPU-visible backing.
+plan.upload_into(mapped_backing)?;
+```
+
+`preflight_write` checks the region, source pitch/length and mip/layer selection
+without cloning command data or touching pixels. The returned `UploadPlan`
+borrows the original source and layout. `upload_into` validates the backing
+size before mutation and writes each BGRA pixel once, directly to its tiled
+address. `readback_into` gathers directly into caller storage after validating
+both spans. Byte slices permit unaligned source/destination pointers and row
+pitches. Source row padding is skipped; destination padding and untouched
+pixels are preserved. Trailing stride padding after the last row is optional.
+The caller owns initialization of unuploaded image padding.
+
+References at Mesa `335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb`:
+
+- [layout.c](https://gitlab.freedesktop.org/mesa/mesa/-/blob/335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb/src/asahi/layout/layout.c):
+  `ail_initialize_gpu_tiled`, `ail_initialize_twiddled`, writable layer alignment.
+- [layout.h](https://gitlab.freedesktop.org/mesa/mesa/-/blob/335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb/src/asahi/layout/layout.h):
+  `ail_space_bits`, AIL modes and size limits.
+- [tiling.cc](https://gitlab.freedesktop.org/mesa/mesa/-/blob/335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb/src/asahi/layout/tiling.cc):
+  tile-row addressing and the incremental Morton walk.
+- [test-twiddling.cpp](https://gitlab.freedesktop.org/mesa/mesa/-/blob/335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb/src/asahi/layout/tests/test-twiddling.cpp):
+  independent bit-loop reference used in host tests.
+
+MIT attribution is retained in `LICENSE-MESA` and the derived source headers.
+
+## Verification
+
+```sh
+cargo test --offline --manifest-path userspace/sgfx-backend-scarlet-agx/Cargo.toml
+cargo check --offline --manifest-path userspace/sgfx-backend-scarlet-agx/Cargo.toml --target aarch64-unknown-scarlet
+```
+
+Host tests exercise response policy without executing any Scarlet syscalls.
+They also compare tiling and direct transfers to the Mesa reference, including
+NPOT/tiny/rectangular images, tile crossings, partial writes, padding, exact
+last-row spans, 16384×16384 layout arithmetic and failure before mutation.
+Native checking requires the Scarlet Rust toolchain and target standard library.
+
+## Native context and transfer implementation
+
+This section supersedes the discovery-only native integration notes above.
+The native implementation now pins Scarlet
+`78761c24e5f1b4f15d802bd136c79ab29f302148`; its buffer transfers use the official
+`gpu_raw::GpuContextUploadBuffer::new` request and
+`commands::GPU_CONTEXT_UPLOAD_BUFFER` constant through the owned native context.
+There is no duplicated wire structure or private numeric control opcode.
+The native module now implements the kernel's actual resource/transfer dialect:
+backend identity `scarlet-agx-g13g`, dialect index zero, token
+`0x4147580000000001`, and the exact 16-byte `TRANSFER_DIALECT_INFO` descriptor
+(`AGX1`, little-endian version one, little-endian feature bits one).
+`Device::create_context(&TRANSFER_DIALECT_INFO)` validates the complete query,
+echoed creation fields and a follow-up context query before returning ownership.
+No queue or rendering support is inferred from context creation.
+
+The SGFX plugin keeps native attachments in its resource table:
+
+- `Context::bind_image` / `unbind_image` and `bind_buffer` / `unbind_buffer`
+  perform real capability attachment and detachment. The caller retains the
+  native owners; the kernel context retains attached backing until retirement.
+- `Context::upload_bgra` and `readback_bgra` operate on already attached images.
+  Upload starts at the source slice origin. Readback writes at the rectangle's
+  original image coordinates in the destination, as required by the native ABI.
+  Bounds, strides and exact last-row spans are checked before controls run.
+- `Context::write_buffer` borrows the original payload for the context-scoped
+  native buffer upload control. The kernel owns direct backing access and the
+  cache clean. It creates no userspace mapping or staging buffer. Offset and
+  length are bounded by the logical resource size, excluding allocation padding;
+  a request is non-empty and at most 64 MiB. Success requires a complete uploaded
+  byte count and unchanged echoed request fields. A failed usercopy can leave a
+  written prefix; errors do not promise rollback.
+- `Context::attach_image` and `attach_buffer` provide stack-only borrowed RAII
+  guards for callers without a persistent resource table. Explicit `detach`
+  exposes retirement errors; guard destruction attempts remaining detachment.
+- `Device::import_bgra_image` consumes an owning `NativeHandle` on every path.
+  It validates extent, transfer usage, token and immutable linear BGRA layout.
+  Attachment then validates backend/device authority. `Image::duplicate_handle`
+  returns one independent owning capability without copying image contents.
+
+Native images use modifier zero, one uncompressed BGRA8 plane, 64-byte row
+pitch alignment and 16 KiB backing alignment. A mismatching layout fails rather
+than applying the pure AIL helper or converting pixels. Transfer capability
+methods require both admitted kernel support bits and the verified dialect
+feature. Resource creation and transfers contain no userspace payload clone,
+pixel staging allocation or CPU rendering path. Kernel native controls own
+coherency; no direct-map cache maintenance is attempted by userspace.
+
+`policy` is also available to host builds. The native transport calls these same
+pure functions for dialect, layout, coordinate, strided-span and buffer-range
+admission. Its host unit tests execute the native policy without issuing any
+Scarlet syscall or defining a second copy of the checks. The native wire types
+and calls themselves are compiled against the Scarlet target.

@@ -1,0 +1,19 @@
+[package]
+name = "sgfx-backend-scarlet-agx-plugin"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+
+[lib]
+name = "sgfx_scarlet_agx"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "22c0ce20ae5d86869da7ac7c612028163c069010" }
+sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf42b75489504e1765183d37f6131f54c", default-features = false, features = ["backend-abi"] }
+
+[target.'cfg(target_os = "scarlet")'.dependencies]
+sgfx-backend-scarlet-agx = { path = "../sgfx-backend-scarlet-agx" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("scarlet"))'] }

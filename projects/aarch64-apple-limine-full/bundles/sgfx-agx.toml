@@ -1,0 +1,6 @@
+# No cached script `output`: every image build invokes Cargo on the current
+# sources with --locked, audits the resulting native DSO, then installs it.
+[[layers]]
+kind = "script"
+source = "sgfx-agx/install.sh"
+to = "/lib/sgfx"

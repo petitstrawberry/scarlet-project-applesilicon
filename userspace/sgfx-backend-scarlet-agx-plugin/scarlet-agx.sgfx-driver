@@ -1,0 +1,4 @@
+abi=2
+name=scarlet-agx
+gpu_backend=scarlet-agx-g13g
+library=libsgfx_scarlet_agx.so

@@ -15,12 +15,12 @@ package = "scarlet"
 
 [bsp.kernel]
 # Native GPU backing and buffer transfers: https://github.com/petitstrawberry/Scarlet/pull/598
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148", package = "scarlet" }
+source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", package = "scarlet" }
 # Currently, the hypervisor feature is disabled for Apple Silicon
 features = { network = true, user-fpu = true, user-vector = true, hypervisor = false, limine = true, sync-debug = true }
 
 [modules]
-"scarlet-module-prototype" = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148", package = "scarlet-module-prototype", enabled = true }
+"scarlet-module-prototype" = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", package = "scarlet-module-prototype", enabled = true }
 "scarlet-driver-apple-efuse" = { path = "../../drivers/nvmem/apple-efuse", enabled = true }
 "scarlet-driver-apple-wdt" = { path = "../../drivers/watchdog/apple-wdt", enabled = true }
 "scarlet-driver-apple-pinctrl" = { path = "../../drivers/gpio/apple-pinctrl", enabled = true }
@@ -64,19 +64,19 @@ output = ".scarlet/images/initramfs-aarch64-apple-full.cpio"
 
 [[images.initramfs.layers]]
 kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148" }
+source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72" }
 subdir = "bundles/sgfx-native"
 bundle = "bundle.toml"
 
 [[images.initramfs.layers]]
 kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148" }
+source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72" }
 subdir = "bundles/base"
 bundle = "bundle.toml"
 
 [[images.initramfs.layers]]
 kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148" }
+source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72" }
 subdir = "bundles/cli-utils"
 bundle = "bundle.toml"
 
@@ -90,7 +90,7 @@ output = ".scarlet/images/rootfs-aarch64-apple-full.ext2"
 
 [[images.rootfs.layers]]
 kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148" }
+source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72" }
 subdir = "bundles/full"
 bundle = "bundle.toml"
 

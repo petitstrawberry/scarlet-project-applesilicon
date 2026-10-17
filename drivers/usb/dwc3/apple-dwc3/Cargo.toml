@@ -7,6 +7,6 @@ edition = "2024"
 path = "src/lib.rs"
 
 [dependencies]
-scarlet = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148", package = "scarlet", default-features = false }
+scarlet = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", package = "scarlet", default-features = false }
 scarlet-driver-apple-atcphy = { path = "../../../phy/apple-atcphy" }
 scarlet-driver-apple-cd321x = { path = "../../typec/apple-cd321x" }

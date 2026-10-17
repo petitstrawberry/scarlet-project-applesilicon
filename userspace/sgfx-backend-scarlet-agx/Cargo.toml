@@ -10,8 +10,8 @@ agx-submit-wire = { path = "../../shared/agx-submit-wire" }
 sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf42b75489504e1765183d37f6131f54c", default-features = false }
 
 [target.'cfg(target_os = "scarlet")'.dependencies]
-gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148", default-features = false, features = ["std"] }
-scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148", default-features = false, features = ["std"] }
+gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", default-features = false, features = ["std"] }
+scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", default-features = false, features = ["std"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("scarlet"))'] }

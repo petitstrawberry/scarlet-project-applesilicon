@@ -146,7 +146,7 @@ dependencies = [
 [[package]]
 name = "scarlet"
 version = "1.0.1"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=78761c24e5f1b4f15d802bd136c79ab29f302148#78761c24e5f1b4f15d802bd136c79ab29f302148"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
 dependencies = [
  "chacha20",
  "fdt",
@@ -162,7 +162,7 @@ dependencies = [
 [[package]]
 name = "scarlet-abi"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=78761c24e5f1b4f15d802bd136c79ab29f302148#78761c24e5f1b4f15d802bd136c79ab29f302148"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
 
 [[package]]
 name = "scarlet-driver-tas5770l"

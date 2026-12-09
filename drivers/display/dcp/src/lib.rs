@@ -28,7 +28,7 @@ use core::any::Any;
 use core::mem;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use scarlet::device::graphics::output::{DisplayOutput, DisplayRegion};
+use scarlet::device::graphics::output::DisplayRegion;
 use scarlet::device::graphics::{
     FramebufferConfig, GpuDisplayResource, GpuPresentOptions, GraphicsDevice, PixelFormat,
 };
@@ -1015,10 +1015,6 @@ impl GraphicsDevice for AppleDcpGraphics {
         }
         self.brightness_percent.store(percent, Ordering::Release);
         Ok(())
-    }
-
-    fn get_outputs(&self) -> Vec<&dyn DisplayOutput> {
-        Vec::new()
     }
 }
 

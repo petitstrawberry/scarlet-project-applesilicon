@@ -95,7 +95,7 @@ let
         inherit pkgs;
         name = "scarlet-kernel-${project}";
         lockFile = "${src}${projectDir}/bsp/Cargo.lock";
-        hash = lib.fakeHash;
+        hash = "sha256-+a45JnQEAL89n/Kz0qy31Ufd+nVG4ytbeTRMv/SDGKA=";
       };
       # The kernel is bound to the Scarlet input by path while the drivers
       # name it by Git revision; without this Cargo would build both. The AVD
@@ -172,7 +172,7 @@ let
     crate "sgfx-backend-scarlet-agx-plugin" {
       name = "sgfx-backend-scarlet-agx-plugin-${arch}";
       package = "sgfx-backend-scarlet-agx-plugin";
-      cargoHash = lib.fakeHash;
+      cargoHash = "sha256-xcjmJNiPNYerPas0s0d+/XBJnLoKYpC4H8xY/6oi0+0=";
       features = [ "programmable" ];
       libraries = [ "sgfx_scarlet_agx" ];
       # The driver is userspace with the packaged std; never linked against
@@ -222,7 +222,7 @@ let
     crate "sgfx-agx-smoke" {
       name = "sgfx-agx-smoke-${arch}";
       package = "sgfx-agx-smoke";
-      cargoHash = lib.fakeHash;
+      cargoHash = "sha256-nxZIdyQ1czPuuRNMJFYnxd1fiB4KZEFkPBzmR/P3KXI=";
       bins = [ "sgfx-agx-smoke" ];
       cargoConfigs = [
         (pkgs.writeText "sgfx-agx-smoke.toml" ''

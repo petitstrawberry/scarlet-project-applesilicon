@@ -32,7 +32,8 @@ pkgs.clangStdenv.mkDerivation {
     pkgs.bison
     pkgs.flex
     pkgs.cmake
-    llvm.clang-unwrapped
+    # Not the unwrapped Clang: its `clang` would shadow the stdenv's wrapped
+    # compiler the host build uses. The cross build names it by path.
     llvm.llvm
     llvm.llvm.dev
     llvm.lld
@@ -67,6 +68,7 @@ pkgs.clangStdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
     export PYTHONDONTWRITEBYTECODE=1
+    export CC=$NIX_CC/bin/cc CXX=$NIX_CC/bin/c++
     export LLVM_CONFIG=${llvm.llvm.dev}/bin/llvm-config
     export AGX_CLANG_LIBDIR=${llvm.libclang.lib}/lib
     export SCARLET_NATIVE_RUNTIME=${nativeRuntime}

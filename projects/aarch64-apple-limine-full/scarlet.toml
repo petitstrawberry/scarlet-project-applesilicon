@@ -3,18 +3,13 @@ schema_version = 2
 [project]
 name = "scarlet-aarch64-apple-limine-full"
 
-# Userspace packages need the native SGFX link recipe that the sgfx-native
-# bundle stages in .scarlet/sgfx: the dynamic interpreter path plus the VirGL
-# driver library. cargo-scarlet passes this through cargo --config.
-[userspace]
-cargo-config = ".scarlet/sgfx/userspace.toml"
-
 [bsp]
 path = "bsp"
 package = "scarlet"
 
 [bsp.kernel]
-# Native GPU backing and buffer transfers: https://github.com/petitstrawberry/Scarlet/pull/598
+# Scarlet dev. The Nix build (nix/packages.nix) requires the flake's scarlet
+# input to be this revision; move both together ("Track Scarlet").
 source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0", package = "scarlet" }
 # Currently, the hypervisor feature is disabled for Apple Silicon
 features = { network = true, user-fpu = true, user-vector = true, hypervisor = false, limine = true, sync-debug = true }
@@ -55,74 +50,6 @@ features = { network = true, user-fpu = true, user-vector = true, hypervisor = f
 "scarlet-driver-apple-dpxbar" = { path = "../../drivers/display/dpxbar", enabled = true }
 "scarlet-driver-dcp" = { path = "../../drivers/display/dcp", enabled = true }
 "scarlet-driver-dcpext" = { path = "../../drivers/display/dcpext", enabled = true }
-
-[images]
-
-[images.initramfs]
-format = "newc"
-output = ".scarlet/images/initramfs-aarch64-apple-full.cpio"
-
-[[images.initramfs.layers]]
-kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0" }
-subdir = "bundles/sgfx-native"
-bundle = "bundle.toml"
-
-[[images.initramfs.layers]]
-kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0" }
-subdir = "bundles/base"
-bundle = "bundle.toml"
-
-[[images.initramfs.layers]]
-kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0" }
-subdir = "bundles/cli-utils"
-bundle = "bundle.toml"
-
-[[images.initramfs.layers]]
-kind = "bundle"
-path = "bundles/sgfx-agx.toml"
-
-[images.rootfs]
-format = "ext2"
-output = ".scarlet/images/rootfs-aarch64-apple-full.ext2"
-
-[[images.rootfs.layers]]
-kind = "bundle"
-source = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0" }
-subdir = "bundles/full"
-bundle = "bundle.toml"
-
-[[images.rootfs.layers]]
-kind = "bundle"
-path = "bundles/sgfx-agx.toml"
-
-[[images.rootfs.layers]]
-kind = "copy"
-source = "rootfs"
-to = "/"
-
-[images.boot]
-format = "limine-uefi"
-output = ".scarlet/images/limine-aarch64-apple-full.img"
-cmdline = "console=ttyS0"
-deps = ["initramfs"]
-
-[[images.boot.layers]]
-kind = "image"
-source = "initramfs"
-to = "/boot/initramfs"
-
-[images.usb-rootfs]
-format = "gpt"
-output = ".scarlet/images/usb-rootfs-aarch64-apple-full.img"
-deps = ["rootfs"]
-
-[[images.usb-rootfs.partitions]]
-source = "rootfs"
-name = "SCARLET_ROOT"
-type = "linux-filesystem"
 
 [runner]
 command = "tools/run.sh"

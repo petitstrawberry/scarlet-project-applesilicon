@@ -64,8 +64,9 @@ cargo build --release --target aarch64-unknown-scarlet \
 ```
 
 The native artifact is under `target/aarch64-unknown-scarlet/release/` in this
-crate. The project-local `bundles/sgfx-agx.toml` recipe rebuilds and audits the
-current sources before installing the DSO and descriptor under `/lib/sgfx`.
+crate. The flake's `sgfx-backend-scarlet-agx-plugin` package builds and audits
+the DSO, and the project's `bundles/sgfx-agx.nix` installs it and the
+descriptor under `/lib/sgfx`.
 
 Host tests exercise the actual canonical command recordings and ResourceTable
 importer with a syscall-free test transport. They check validation before side

@@ -16,14 +16,14 @@ core IR uses `040dbb5cf42b75489504e1765183d37f6131f54c`, matching the plugin.
 Native GPU and handle APIs use Scarlet
 `407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0`.
 
-Build through the official project image recipe, which supplies the Scarlet
-loader's dynamic-import linkage and installs the actual audited executable:
+Build through the project's Nix package, which supplies the Scarlet loader's
+dynamic-import linkage; the images install it:
 
 ```sh
-cargo scarlet image --project projects/aarch64-apple-limine-full
+nix build --accept-flake-config .#sgfx-agx-smoke
 ```
 
-Use `/bin/sgfx-agx-smoke` from that image. A standalone Cargo check proves type
+Use `/bin/sgfx-agx-smoke` from an image. A standalone Cargo check proves type
 compatibility only; an arbitrary standalone release ELF is not an image input.
 The executable must retain dynamic JUMP_SLOT imports for exactly `dlopen`, `dlsym`
 and `dlerror`, supplied by `/bin/scarlet-ld`. Do not silence unresolved imports

@@ -24,6 +24,10 @@ TOOLS_DIR = PROXYCLIENT_DIR / "tools"
 BUILD_UBOOT = PROJECT_DIR / "build-uboot.sh"
 DEFAULT_M1N1 = M1N1_DIR / "build" / "m1n1.bin"
 FIRMWARE_DIR = PROJECT_DIR / ".scarlet" / "firmware"
+# The flake's boot image (nix/packages.nix): the kernel and the initramfs on a
+# Limine UEFI image. build_image links the last build here.
+NIX_BOOT_LINK = PROJECT_DIR / ".scarlet" / "nix" / "boot"
+BOOT_IMAGE = pathlib.Path(".scarlet") / "images" / "limine-aarch64-apple-full.img"
 DEFAULT_IMAGE_ADDR = 0x900000000
 DEFAULT_IMAGE_MAP_SIZE = 0x40000000
 DEFAULT_ENTRY_POINT = 0x800
@@ -289,10 +293,18 @@ def enter_serial_mode(timeout):
 
 
 def build_image(args):
-    cmd = ["cargo", "scarlet", "image", "--project", args.project]
-    if args.release:
-        cmd.append("--release")
-    run_checked(cmd)
+    output = "scarlet-boot-apple" if args.release else "scarlet-boot-apple-debug"
+    NIX_BOOT_LINK.parent.mkdir(parents=True, exist_ok=True)
+    run_checked(
+        [
+            "nix",
+            "build",
+            "--accept-flake-config",
+            "--out-link",
+            str(NIX_BOOT_LINK),
+            f"{REPO_ROOT}#{output}",
+        ]
+    )
 
 
 def default_payload_path(machine):
@@ -863,9 +875,9 @@ def main():
         "--release",
         action="store_true",
         default=env_flag("SCARLET_RELEASE") is True,
-        help="Build the Scarlet image in release mode",
+        help="Boot the release kernel (scarlet-boot-apple) instead of the dev-profile one",
     )
-    parser.add_argument("--no-build", action="store_true", help="Use the existing Scarlet image")
+    parser.add_argument("--no-build", action="store_true", help="Use the existing Scarlet image instead of building it with Nix")
     parser.add_argument("--no-reboot", action="store_true", help="Skip target reboot via macvdmtool before boot")
     parser.add_argument("--skip-chainload", action="store_true", help="Do not chainload fresh m1n1 before starting HV")
     parser.add_argument("--proxy-device", default=None, help="Primary m1n1 proxy UART device (auto-detected if omitted)")
@@ -889,7 +901,12 @@ def main():
         help="Build generated m1n1/U-Boot payloads when stale, always, or never",
     )
     parser.add_argument("--machine", default="j293", help="Machine code for DTB selection")
-    parser.add_argument("--image", type=pathlib.Path, default=PROJECT_DIR / ".scarlet" / "images" / "limine-aarch64-apple-full.img", help="Scarlet Limine UEFI image")
+    parser.add_argument(
+        "--image",
+        type=pathlib.Path,
+        default=NIX_BOOT_LINK / BOOT_IMAGE,
+        help="Scarlet Limine UEFI image (default: the last Nix-built boot image)",
+    )
     parser.add_argument("--image-addr", type=parse_int, default=DEFAULT_IMAGE_ADDR, help="Guest physical RAM address used by U-Boot blkmap")
     parser.add_argument("--image-map-size", type=parse_int, default=DEFAULT_IMAGE_MAP_SIZE, help="U-Boot blkmap window size")
     parser.add_argument("--entry-point", type=parse_int, default=DEFAULT_ENTRY_POINT, help="Raw guest payload entry offset")
@@ -936,7 +953,8 @@ def main():
     args = parser.parse_args()
 
     args.project = str(pathlib.Path(args.project).resolve())
-    args.image = pathlib.Path(args.image).resolve()
+    # Not resolved: the default follows the Nix out-link a build updates.
+    args.image = pathlib.Path(args.image).absolute()
     args.payload = (
         pathlib.Path(args.payload).resolve()
         if args.payload

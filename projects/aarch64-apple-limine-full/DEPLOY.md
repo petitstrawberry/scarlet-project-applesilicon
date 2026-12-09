@@ -24,13 +24,18 @@ Docker 内で `make apple_m1_defconfig && make` を実行する。
 
 ## 2. Scarlet イメージビルド
 
+イメージは Nix でビルドする（`nix/packages.nix`、構成は `images.nix`）。
+
 ```bash
-cargo scarlet image --project projects/aarch64-apple-limine-full --image boot --release
+nix build --accept-flake-config .#scarlet-boot-apple
 ```
 
-出力：`.scarlet/images/limine-aarch64-apple-full.img`。現在のbase＋CLI＋SGFX構成は80MiB。
-このコマンドはrootfsを生成せず、initramfsから起動する。開発用バイナリは
-RAM起動枠の1GiBを超える場合があるため、実機起動には`--release`を指定する。
+出力：`result/.scarlet/images/limine-aarch64-apple-full.img`。現在のbase＋CLI＋SGFX構成は80MiB。
+このイメージはrootfsを含まず、initramfsから起動する。`.#scarlet-boot-apple` は
+リリースカーネル、`.#scarlet-boot-apple-debug` は BSP の dev プロファイルの
+カーネルを載せる。開発用バイナリはRAM起動枠の1GiBを超える場合があるため、
+実機起動にはリリース版を使う。rootfs は `.#scarlet-rootfs-apple`、USB 用 GPT
+ディスクは `.#scarlet-usb-rootfs-apple`。
 
 ## 3. デプロイ（m1n1 HV モード）
 
@@ -46,16 +51,17 @@ ls /dev/cu.usbmodem*
 デプロイ実行：
 ```bash
 python3 projects/aarch64-apple-limine-full/tools/deploy_m1n1_usb.py \
-  --no-build \
+  --release \
   --proxy-device /dev/cu.usbmodemC02DN1XV0KPF1 \
   --secondary-device /dev/cu.usbmodemC02DN1XV0KPF3 \
   --connect-timeout 60
 ```
 
-`--no-build` を外せばイメージビルドから自動実行。
-`cargo scarlet run --project projects/aarch64-apple-limine-full` から実行する
-場合は、cargo-scarlet が先にイメージを生成し、project runner が
-`deploy_m1n1_usb.py --no-build` を呼ぶため二重ビルドしない。
+スクリプトは起動前に `nix build` でブートイメージをビルドする（`--release` で
+`scarlet-boot-apple`、指定しなければ `scarlet-boot-apple-debug`）。結果は
+`.scarlet/nix/boot` にリンクされ、`--no-build` はビルドせずにそのイメージを使う。
+別のイメージは `--image` で渡す。project runner（`tools/run.sh`）も同じく
+ビルドしてから起動する。
 `--no-build`はScarlet imageだけを対象とし、m1n1/U-Boot payloadは
 chainload前に検査される。デフォルトの`--payload-build auto`は入力変更時だけ
 payloadを再生成する。`always`は強制再生成、`never`はstale時に停止する。

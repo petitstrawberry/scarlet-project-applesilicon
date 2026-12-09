@@ -20,6 +20,9 @@ version = "0.1.0"
 [[package]]
 name = "agx-submit-wire"
 version = "0.1.0"
+dependencies = [
+ "agx-shader-pack",
+]
 
 [[package]]
 name = "agx-uat"

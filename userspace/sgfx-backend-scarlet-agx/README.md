@@ -239,3 +239,79 @@ or programmable-graphics support. The SGFX plugin keeps the broad RENDERING
 and ASYNC capabilities clear because its clear API waits synchronously.
 Kernel queue/feature advertisement remains gated
 on its actual connected and verified hardware executor.
+
+## Cached compiled storage for Draw integration
+
+`CodeBuffer::upload(&Device, Rc<Context>, &[u8])` creates a cold cache entry
+using the existing generic allocation/attachment/upload controls. Its backing
+is explicitly **not CPU-visible**: a CPU-visible generic buffer may have a
+persistent writable userspace mapping, which would bypass upload controls and
+the backend CPU/GPU access gate. The wrapper keeps its buffer capability private
+and exposes no raw handle, mapping, re-upload, or detachable buffer reference.
+Replacing compiled storage creates a new entry with a never-reused wrapper
+`generation()`, independent of SGFX resource indices and native handle reuse.
+
+Upload borrows the original compiled bytes and copies them directly once into
+kernel-owned backing, with no userspace staging. The official kernel upload
+acquires the backend CPU-access guard, copies and cleans to PoC, then releases
+the guard. This is not a zero-copy upload. A failed/partial upload cannot escape
+as a successful cache entry: the already-installed owner detaches during error
+cleanup while its buffer and context are still live.
+
+`range(offset, byte_len)` returns a stack-only `CodeBufferRange` borrowing the
+owner. It validates nonempty logical bounds (excluding allocation padding),
+resolves current context attachment authority, and allocates or copies no code.
+The view exposes scalar range/generation metadata and the actual context token;
+`belongs_to(&Context)` permits callers to reject cross-context resources before
+submission. Dropping the entry detaches before either native owner closes.
+Kernel-owned accepted submissions must independently retain physical owners,
+GPU mappings and the global CPU/GPU gate until retirement or quarantine.
+
+This storage helper does not admit shaders, validate instruction/graphics ABI
+metadata or submit Draw. Those require the parent-owned bounded Draw wire and
+kernel implementation. Kernel code admission must independently reject backing
+that permits CPU mappings; userspace wrapper discipline alone is insufficient
+against raw clients. Immutable buffer creation flags were published in Scarlet
+`1278d52f91cbe3a3a2ddd3f6c3193f800b496b72` (`GpuBufferCreateInfo.flags`,
+`with_flags`, `cpu_visible()`) to enable that backend check without changing mmap
+policy for other buffers. The per-job kernel mapping is expected to be GPU
+read-only, with pointers constructed from validated offsets rather than a
+userspace GPU VA. No shader substitution or CPU rendering is implemented.
+
+## Bounded native Draw transport
+
+`Context::draw_bgra(image, rect, clear_rgba, &code_range, &metadata,
+&coefficients, first_vertex, vertex_count)` encodes the shared 512-byte
+`DrawCommand` containing a combined full-image clear and TriangleList Draw.
+Resource tokens come from this context's actual image/code attachments;
+cross-context code owners are rejected. The shared encoder validates stage
+bounds, metadata, coefficients and draw limits before the first native call.
+No compiled code/source bytes or userspace GPU addresses enter the packet:
+it carries the code attachment token and checked offset/length. Up to 256
+coefficient bytes are copied into the bounded command, distinct from the
+persistent code payload. The kernel constructs executable pointers from its
+mappings and validated metadata.
+
+`supports_draw()` requires the real negotiated `GPU_DRAW_JOB` feature, QUEUE
+support and admitted owned async queue. Such a queue must report exactly 512
+bytes consistently in device/create/query/async admission; clear-only queues
+still require exactly 64 bytes. The smaller clear commands remain usable
+after Draw admission. A larger limit alone never enables Draw. Submission
+uses the official owned async ABI and waits for terminal COMPLETE, preserving
+response echo and independently retained physical-owner checks.
+
+This transport implementation does not establish hardware proof or public
+SGFX capabilities. Compiler integration, kernel execution and actual Draw
+tests are coordinated separately. No broad programmable graphics or
+presentation capability is inferred merely from these methods existing.
+
+BGRA allocation now requests the actual combined usage `0x2b`:
+RENDER_TARGET, PRESENTABLE, TRANSFER_DST and TRANSFER_SRC. The kernel-selected
+linear layout/backing remains the same; neither a presentation copy nor a
+second allocation is introduced. Creation/query echoes must preserve the exact
+usage. `Context::supports_presentation()` reads the actual native PRESENTATION
+execution bit, independently of these usage flags. The plugin must additionally
+open/query a ready real display and await native GPU completion before flipping
+an exported native image through the display's swapchain API. An image handle
+duplicate retains actual generic kernel backing ownership; it is not a copied
+framebuffer or a userspace GPU address.

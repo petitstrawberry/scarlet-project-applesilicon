@@ -70,11 +70,20 @@ def audit(path):
     if not {4, 0x6FFFFEF5}.issubset(tags):
         raise ValueError("native DSO must provide both SysV and GNU symbol hashes")
     exports = set()
+    runtime_imports = []
     for item in record["DynamicSymbols"]:
         s = item["Symbol"]
         name = s["Name"]["Name"]
         if name and s["Section"]["Value"] == 0:
-            raise ValueError(f"unresolved dynamic symbol: {name}")
+            # Scarlet 1278d52 scarlet-dl::runtime::initialize registers this
+            # process.envp data address before loading DSOs/constructors. The
+            # SDK a071222 C runtime intentionally imports it as extern_weak.
+            # No other undefined symbol (including strong environ) is allowed.
+            if (name == "environ" and s["Binding"]["Value"] == 2
+                    and s["Type"]["Value"] in (0, 1)):
+                runtime_imports.append("environ")
+            else:
+                raise ValueError(f"unresolved dynamic symbol: {name}")
         if s["Section"]["Value"] and s["Binding"]["Value"] in (1, 2) and s["Other"]["Value"] & 3 in (0, 3):
             if name == ENTRY and s["Type"]["Value"] != 2:
                 raise ValueError("SGFX entry must be a function")
@@ -93,7 +102,7 @@ def audit(path):
     if descriptor != expected:
         raise ValueError("driver descriptor differs from the native SGFX contract")
     return {"target": TARGET, "soname": LIBRARY, "exports": sorted(exports),
-            "relocations": dict(relocations), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "relocations": dict(relocations), "runtime_imports": runtime_imports, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "cargo_lock_sha256": hashlib.sha256((PLUGIN / "Cargo.lock").read_bytes()).hexdigest()}
 
 
@@ -117,18 +126,59 @@ def verify_host_loader(output):
              "--manifest-path", str(RECIPE / "loader-probe/Cargo.toml"), "--", directory], cwd=RECIPE, env=env)
 
 
+def build_compiler(output):
+    """Build the pinned host generators and genuine target compiler in place.
+
+    These are normal persistent build trees. Immutable source files are
+    symlinked by the producer; no copied Git dependency checkout is created.
+    Ninja checks current source/port inputs on every image build.
+    """
+    producer = ROOT / "userspace/sgfx-shader-agx/native"
+    source_value = os.environ.get("SCARLET_AGX_MESA_SOURCE")
+    if not source_value or not Path(source_value).is_dir():
+        raise ValueError("SCARLET_AGX_MESA_SOURCE is required; use the project nix develop shell")
+    source = Path(source_value).resolve()
+    python = os.environ.get("SCARLET_AGX_BUILD_PYTHON", sys.executable)
+    compiler = output / "compiler"
+    compiler.mkdir(parents=True, exist_ok=True)
+    host = compiler / "host"
+    native = compiler / "native"
+    cross = compiler / "scarlet.ini"
+    run([python, str(producer / "scarlet-cross.py"), "--output", str(cross)])
+    run([python, str(producer / "build.py"), "--source", str(source), "--work", str(host)])
+    generated = host / "build/src/asahi/libagx"
+    run([python, str(producer / "build.py"), "--source", str(source), "--work", str(native),
+         "--cross", str(cross), "--generated-libagx", str(generated)])
+    library = native / "lib"
+    archive = library / "libscarlet_agx.a"
+    if not archive.is_file():
+        raise ValueError("source-built native Mesa compiler is missing")
+    report = {
+        "mesa_rev": "335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb",
+        "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "runtime": os.environ.get("SCARLET_NATIVE_RUNTIME"),
+        "producer_sha256": {str(p.relative_to(producer)): hashlib.sha256(p.read_bytes()).hexdigest()
+                            for p in sorted(producer.rglob("*")) if p.is_file() and "__pycache__" not in p.parts},
+    }
+    (compiler / "source-build.json").write_text(json.dumps(report, indent=2) + "\n")
+    return library
+
+
 def build(project, install_dir=None, verify_loader=False):
     output = project.resolve() / ".scarlet/sgfx-agx"
     target_dir = output / "build"
     output.mkdir(parents=True, exist_ok=True)
+    compiler_library = build_compiler(output)
+    env = environment(target_dir)
+    env["AGX_MESA_LIB_DIR"] = str(compiler_library)
     # Always ask Cargo to validate and build the current locked source graph.
     # No existing output file or prior image lock can bypass this invocation.
     run(["cargo", "rustc", "--locked", "--release", "--target", TARGET,
-         "--manifest-path", str(PLUGIN / "Cargo.toml"), "--lib", "--",
+         "--manifest-path", str(PLUGIN / "Cargo.toml"), "--features", "programmable", "--lib", "--",
          "-C", "link-arg=--hash-style=both", "-C", "link-arg=-z", "-C", "link-arg=now",
          "-C", "link-arg=-z", "-C", "link-arg=defs", "-C", "link-arg=--exclude-libs=ALL",
          "-C", "link-arg=--entry=0", "-C", "link-arg=-soname", "-C", f"link-arg={LIBRARY}"],
-        cwd=PLUGIN, env=environment(target_dir))
+        cwd=PLUGIN, env=env)
     artifact = target_dir / TARGET / "release" / LIBRARY
     report = audit(artifact)
     (output / "driver-elf.json").write_text(json.dumps(report, indent=2) + "\n")

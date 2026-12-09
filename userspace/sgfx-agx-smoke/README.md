@@ -1,9 +1,10 @@
-# AGX SGFX transfer and GPU clear smoke
+# AGX SGFX transfer, Draw and presentation smoke
 
 This executable opens the real AGX SGFX v2 plugin through the upstream
 `sgfx-backend-loader` manifest discovery and dynamic loader. It does not link
 an in-process fake backend. Default mode checks transfers; explicit `--clear`
-adds real clear render passes. Neither mode issues draw commands.
+adds real clear render passes. `--draw` requests caller-WGSL programmable Draw;
+`--present-clear` and `--present` separately exercise native image presentation.
 
 It requires a ready `/dev/gpu0`, `/bin/scarlet-ld`, and the installed pair:
 
@@ -13,21 +14,22 @@ It requires a ready `/dev/gpu0`, `/bin/scarlet-ld`, and the installed pair:
 The ABI and loader use SGFX `22c0ce20ae5d86869da7ac7c612028163c069010`;
 core IR uses `040dbb5cf42b75489504e1765183d37f6131f54c`, matching the plugin.
 Native GPU and handle APIs use Scarlet
-`78761c24e5f1b4f15d802bd136c79ab29f302148`.
+`1278d52f91cbe3a3a2ddd3f6c3193f800b496b72`.
 
-From the Apple project repository root, build using the existing native SGFX
-link configuration; this command does not modify that recipe or the project:
+Build through the official project image recipe, which supplies the Scarlet
+loader's dynamic-import linkage and installs the actual audited executable:
 
 ```sh
-cargo build --release --locked \
-  --manifest-path userspace/sgfx-agx-smoke/Cargo.toml \
-  --target aarch64-unknown-scarlet \
-  --config projects/aarch64-apple-limine-full/.scarlet/sgfx/userspace.toml
+cargo scarlet image --project projects/aarch64-apple-limine-full
 ```
 
-Artifact:
-`userspace/sgfx-agx-smoke/target/aarch64-unknown-scarlet/release/sgfx-agx-smoke`.
-Install this file as `/bin/sgfx-agx-smoke` alongside the dependencies above.
+Use `/bin/sgfx-agx-smoke` from that image. A standalone Cargo check proves type
+compatibility only; an arbitrary standalone release ELF is not an image input.
+The executable must retain dynamic JUMP_SLOT imports for exactly `dlopen`, `dlsym`
+and `dlerror`, supplied by `/bin/scarlet-ld`. Do not silence unresolved imports
+with linker ignore flags. The plugin's `programmable` feature additionally needs
+the genuine source-built Mesa runtime archive in the official recipe.
+
 On the Scarlet shell:
 
 ```sh
@@ -42,7 +44,8 @@ it as the second argument. To require real GPU clear jobs as well:
 ```
 
 `--clear` requires the actual kernel `GPU_CLEAR_JOB` capability, READY state,
-native QUEUE and transfer support, a 64-byte command limit, backend identity
+native QUEUE and transfer support, a 64-byte clear-only command limit (512
+when the native Draw feature is also advertised), backend identity
 `scarlet-agx-g13g`, and the exact supported AGX dialect token/version/features.
 Missing support is a failure; there is no CPU clear or fallback. The pinned
 public SGFX ABI has no dedicated clear capability bit; its general RENDERING
@@ -53,7 +56,7 @@ the native clear transport.
 
 The ELF interpreter supplies the only undefined
 symbols (`dlopen`, `dlsym`, `dlerror`); the executable has no DT_NEEDED dependency
-on the VirGL library named by the existing general SGFX link configuration.
+on a different SGFX backend.
 
 The test records canonical borrowed SGFX IR and checks:
 
@@ -152,3 +155,54 @@ cargo test --locked --manifest-path userspace/sgfx-agx-smoke/Cargo.toml
 ```
 
 Building and host-testing this crate does not execute it on hardware.
+
+## Caller-WGSL Draw
+
+```sh
+/bin/sgfx-agx-smoke --draw
+```
+
+This requires the real native Draw capability and a plugin built with its real
+Mesa compiler. It records the application WGSL in `src/draw.rs`, with named
+`triangle_vertex` / `triangle_fragment` entry points, no vertex buffer or bindings,
+and three different vertex colors. Two canonical Clear/Store + programmable Draw
+passes use the same pipeline and two asymmetric background colors. Failure to
+compile or execute is a failure; no clear-only or fixed-shader replacement exists.
+
+After each real COMPLETE receipt, full and partial strided readbacks check three
+interior pixel centers against independent barycentric RGB values and six
+background points. RGB tolerance covers interpolation/UNORM rounding; alpha is
+exact. Prefix/suffix guards, row padding and all bytes outside a partial readback
+must remain untouched. The checker observes point samples; it does not generate
+or upload a CPU-rendered expected image. `SGFX_AGX_SMOKE_DRAW_PASS` requires both
+jobs and all checks. Host tests validate the oracle and actual canonical recording,
+not GPU execution.
+
+## Direct GPU-image presentation
+
+```sh
+/bin/sgfx-agx-smoke --present-clear
+/bin/sgfx-agx-smoke --present
+```
+
+`--present-clear` renders actual GPU clear passes and never enables/claims Draw.
+`--present` implies `--draw`, runs the small-image Draw/readback proof first, then
+renders full-canvas caller-WGSL images for presentation. Both modes require the
+plugin's native PRESENTATION capability and a ready BGRA `/dev/display0`.
+
+The test opens an ordinary display handle and uses the public SDK's
+`DisplayInfo`, `DisplayPresentImage` and official display controls. No CPU scanout
+mapping or image copy is constructed. Two distinct SGFX images match the exact
+current display canvas; each exported handle is the actual owned native GPU image,
+with PRESENTABLE usage, linear BGRA, 64-byte pitch and 16 KiB backing alignment.
+Four frames alternate images 0/1/0/1. The current front is never rewritten.
+
+Each frame waits for the real SGFX COMPLETE receipt before issuing
+FULL_FRAME|SWAPCHAIN_BUFFER presentation; the successful display call observes
+the matching hardware D589 flip completion before the previous image is reusable.
+An error stops all reuse/flip attempts; kernel owners retain unresolved scanout
+backing independently of userspace handle destruction. On success the test
+restores the native framebuffer with the official DISPLAY_PRESENT control before
+retiring either SGFX output image. Success markers distinguish PRESENT_CLEAR from
+PRESENT_DRAW. Hardware proof must come from executing the audited image, not from
+host lifecycle tests or a successful build.

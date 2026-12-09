@@ -18,6 +18,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
     };
+    mesa-src = {
+      url = "git+https://gitlab.freedesktop.org/mesa/mesa.git?rev=335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb&shallow=1";
+      flake = false;
+    };
     macvdmtool-src = {
       url = "github:AsahiLinux/macvdmtool/b22ae51eb43a0e1daa21d41616ac899f28e7bf8a";
       flake = false;
@@ -31,6 +35,7 @@
       scarlet-rust-toolchain,
       scarlet-sdk,
       macvdmtool-src,
+      mesa-src,
     }:
     let
       supportedSystems = [
@@ -50,6 +55,10 @@
           pythonEnv = pkgs.python3.withPackages (ps: [
             ps.construct
             ps.pyserial
+            ps.mako
+            ps.pyyaml
+            ps.packaging
+            ps.setuptools
           ]);
 
           cargo-scarlet = pkgs.rustPlatform.buildRustPackage {
@@ -129,6 +138,12 @@
               pkgs.git
               pkgs.curl
               pkgs.gnumake
+              pkgs.meson
+              pkgs.ninja
+              pkgs.pkg-config
+              pkgs.bison
+              pkgs.flex
+              pkgs.cmake
               pkgs.perl
               pkgs.dtc
               pkgs.e2fsprogs
@@ -141,6 +156,12 @@
               pkgs.llvmPackages.llvm
               pkgs.clang
               pkgs.lld
+              pkgs.llvmPackages.libclang
+              pkgs.llvmPackages.libclang.lib
+              pkgs.llvmPackages.libclang.dev
+              pkgs.llvmPackages.libclc
+              pkgs.spirv-llvm-translator
+              pkgs.spirv-tools
               pkgs.pkgsCross.aarch64-multiplatform.buildPackages.gcc
               pythonEnv
             ]
@@ -149,6 +170,16 @@
             shellHook = ''
               export PATH="${rustToolchain}/bin:$PATH"
               export SCARLET_RUST_ACTIVE_BIN="${rustToolchain}/bin"
+              export SCARLET_RUST_TOOLCHAIN="${rustToolchain}"
+              export SCARLET_NATIVE_RUNTIME="${scarlet-sdk.packages.${system}.scarlet-native-runtime}"
+              export SCARLET_AGX_MESA_SOURCE="${mesa-src}"
+              export SCARLET_LLVM_LIBC_SOURCE_DIR="${scarlet-sdk.inputs.llvm-src}/libc"
+              export SCARLET_NATIVE_CC="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
+              export SCARLET_NATIVE_CXX="${pkgs.llvmPackages.clang-unwrapped}/bin/clang++"
+              export SCARLET_NATIVE_AR="${pkgs.llvmPackages.llvm}/bin/llvm-ar"
+              export SCARLET_AGX_BUILD_PYTHON="${pythonEnv}/bin/python3"
+              export LLVM_CONFIG="${pkgs.llvmPackages.llvm.dev}/bin/llvm-config"
+              export AGX_CLANG_LIBDIR="${pkgs.llvmPackages.libclang.lib}/lib"
               # Adding cross GCC to the shell must not select it for host
               # configure checks (for example Vulkan-Headers' CMake project).
               export CC="${pkgs.clang}/bin/clang"

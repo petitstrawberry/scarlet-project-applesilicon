@@ -1,4 +1,4 @@
-//! Native resource/transfer transport. No CPU renderer or implicit GPU coherency.
+//! Native resource/transfer and bounded clear/Draw transport. No CPU renderer.
 use crate::attachments::{self, Kind, ResourceKey};
 use agx_submit_wire::native as wire;
 use core::cell::{RefCell, RefMut};
@@ -7,6 +7,10 @@ use gpu_raw::{
     GpuImagePlaneLayout, GpuQueryInfo, commands,
 };
 use scarlet_os::handle::{Handle, HandleError};
+
+#[path = "code_buffer.rs"]
+mod code_buffer;
+pub use code_buffer::{CodeBuffer, CodeBufferRange};
 
 use crate::{
     Admission, DeviceInfoView, Extent2D, PixelRect, ValidationError, validate_device_info,
@@ -25,6 +29,13 @@ const _: () = {
     assert!(crate::validation::MAX_COMMAND_BYTES == gpu_raw::GPU_MAX_OPAQUE_COMMAND_SIZE);
     assert!(policy::BGRA8_FORMAT == gpu_raw::GPU_IMAGE_FORMAT_BGRA8_UNORM);
     assert!(policy::LINEAR_MODIFIER == gpu_raw::GPU_IMAGE_MODIFIER_LINEAR);
+    assert!(
+        policy::BGRA_IMAGE_USAGE
+            == gpu_raw::GPU_IMAGE_USAGE_RENDER_TARGET
+                | gpu_raw::GPU_IMAGE_USAGE_PRESENTABLE
+                | gpu_raw::GPU_IMAGE_USAGE_TRANSFER_DST
+                | gpu_raw::GPU_IMAGE_USAGE_TRANSFER_SRC
+    );
     assert!(policy::MAX_IMAGE_TRANSFER_BYTES == gpu_raw::GPU_MAX_IMAGE_UPLOAD_SIZE);
     assert!(policy::MAX_BUFFER_TRANSFER_BYTES == gpu_raw::GPU_MAX_BUFFER_UPLOAD_SIZE);
     assert!(core::mem::size_of::<gpu_raw::GpuContextUploadBuffer>() == 48);
@@ -189,8 +200,8 @@ impl Device {
         self.create_context_inner(Some(expected_dialect_info))
     }
 
-    /// Negotiate the kernel's exact known resource/clear descriptor. Features
-    /// one and three are accepted; all unknown bytes, versions and bits fail.
+    /// Negotiate the kernel's exact supported resource/clear/Draw descriptor.
+    /// All unknown bytes, versions and feature bits fail closed.
     pub fn create_supported_context(&self) -> Result<Context, Error> {
         self.create_context_inner(None)
     }
@@ -233,6 +244,11 @@ impl Device {
             current.admission.reported_execution_support(),
             current.admission.reported_command_limit(),
         )?;
+        let draw = policy::admit_gpu_draw(
+            features,
+            current.admission.reported_execution_support(),
+            current.admission.reported_command_limit(),
+        )?;
         let mut request = gpu_raw::GpuCreateContext::new(0, DIALECT_TOKEN);
         // SAFETY: Exact initialized create record, exclusively borrowed until return.
         unsafe {
@@ -264,8 +280,11 @@ impl Device {
         {
             return Err(Error::InvalidMetadata("AGX context query"));
         }
-        let queue = if clear {
-            Some(NativeQueue::create(&handle)?)
+        let queue = if clear || draw {
+            Some(NativeQueue::create(
+                &handle,
+                current.admission.reported_command_limit(),
+            )?)
         } else {
             None
         };
@@ -401,8 +420,8 @@ impl Device {
         })
     }
 
-    /// Allocate a single-level BGRA8 storage image with transfer usage only.
-    /// This creates no render target, context, transfer or presentation promise.
+    /// Allocate one BGRA8 backing with transfer/render-target/presentable usage.
+    /// Usage alone establishes no connected execution/display capability.
     /// Layout and modifier are owned exactly as reported, never synthesized.
     pub fn allocate_bgra_image(&self, extent: Extent2D) -> Result<Image, Error> {
         let logical_bytes = u64::from(extent.width())
@@ -413,7 +432,7 @@ impl Device {
             return Err(Error::InvalidSize);
         }
         self.query_info()?.admission.require_memory()?;
-        let usage = gpu_raw::GPU_IMAGE_USAGE_TRANSFER_DST | gpu_raw::GPU_IMAGE_USAGE_TRANSFER_SRC;
+        let usage = policy::BGRA_IMAGE_USAGE;
         let mut request = GpuCreateImage::new_with_usage(extent.width(), extent.height(), usage);
         // SAFETY: exact initialized request record for GPU_CREATE_IMAGE.
         unsafe {
@@ -468,13 +487,14 @@ impl Device {
     }
 }
 
-/// One real, context-owned queue for the single implemented bounded command.
-/// Creation/query occur once on context admission, never during a clear.
+/// One real, context-owned bounded queue. Creation/query occur once on context
+/// admission. Its exact size follows actual negotiated feature support.
 struct NativeQueue {
     handle: Handle,
+    max_command_size: u32,
 }
 impl NativeQueue {
-    fn create(context: &Handle) -> Result<Self, Error> {
+    fn create(context: &Handle, max_command_size: u32) -> Result<Self, Error> {
         let mut request = gpu_raw::GpuCreateQueue::new();
         // SAFETY: Initialized exact queue creation record for this owned context.
         unsafe { context.control(commands::GPU_CREATE_QUEUE, &mut request as *mut _ as usize) }?;
@@ -483,7 +503,7 @@ impl NativeQueue {
         if request.flags != 0
             || request.reserved != 0
             || request.reserved2 != 0
-            || request.max_opaque_command_size != wire::CLEAR_PACKET_SIZE as u32
+            || request.max_opaque_command_size != max_command_size
         {
             return Err(Error::InvalidMetadata("AGX clear queue creation"));
         }
@@ -509,16 +529,22 @@ impl NativeQueue {
         if asynchronous.reserved != 0
             || asynchronous.reserved2 != 0
             || asynchronous.max_pending_submissions != 1
-            || asynchronous.max_opaque_command_size != wire::CLEAR_PACKET_SIZE as u32
+            || asynchronous.max_opaque_command_size != max_command_size
         {
             return Err(Error::InvalidMetadata(
                 "AGX independently owned async queue admission",
             ));
         }
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            max_command_size,
+        })
     }
 
-    fn submit(&self, bytes: &[u8; wire::CLEAR_PACKET_SIZE]) -> Result<(), Error> {
+    fn submit(&self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() || bytes.len() > self.max_command_size as usize {
+            return Err(Error::InvalidSize);
+        }
         let mut request = gpu_raw::GpuQueueSubmitAsync::new(bytes)?;
         // SAFETY: The stack packet remains borrowed until the kernel has copied
         // it into an owned GpuSubmission. The independently driven kernel worker
@@ -556,7 +582,7 @@ impl NativeQueue {
                 accepted: request.accepted,
             },
             bytes.as_ptr() as usize as u64,
-            wire::CLEAR_PACKET_SIZE as u32,
+            bytes.len() as u32,
         );
         let admission = validate_response(request.abi_version, request.result);
         if let Some(completion) = completion {
@@ -711,6 +737,19 @@ impl Context {
         self.supports_gpu_clear()
     }
 
+    pub const fn supports_draw(&self) -> bool {
+        self.features & wire::GPU_DRAW_JOB != 0
+            && self.support & gpu_raw::GPU_EXECUTION_SUPPORT_QUEUE != 0
+            && self.queue.is_some()
+    }
+
+    /// Actual native device advertisement, not inferred from image usage.
+    /// Callers must additionally open/query the connected real display before
+    /// exposing presentation and wait for GPU completion before a native flip.
+    pub const fn supports_presentation(&self) -> bool {
+        self.support & gpu_raw::GPU_EXECUTION_SUPPORT_PRESENTATION != 0
+    }
+
     /// Enqueue one full-image clear as an independently owned kernel submission,
     /// then wait on its read-only completion. Only observed retirement succeeds;
     /// failure does not certify quiescence or release kernel-retained backing.
@@ -737,6 +776,73 @@ impl Context {
         let mut bytes = [0u8; wire::CLEAR_PACKET_SIZE];
         wire::encode_clear(&mut bytes, command)
             .map_err(|_| Error::InvalidMetadata("AGX clear packet"))?;
+        self.queue
+            .as_ref()
+            .ok_or(Error::Unsupported)?
+            .submit(&bytes)
+    }
+
+    /// Submit one actual combined clear + programmable Draw. Shader code stays
+    /// in the borrowed cache owner's non-mappable native backing. Only bounded
+    /// command metadata/coefficient bytes are copied into the kernel request.
+    /// Acceptance transfers independently retained physical owners; success
+    /// requires terminal COMPLETE observation just as for clear_bgra.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_bgra(
+        &self,
+        image: &Image,
+        rect: PixelRect,
+        clear_rgba: [f32; 4],
+        code: &CodeBufferRange<'_>,
+        metadata: &agx_shader_pack::draw::GraphicsMetadata,
+        coefficients: &[u8],
+        first_vertex: u32,
+        vertex_count: u32,
+    ) -> Result<(), Error> {
+        if !self.supports_draw() {
+            return Err(Error::Unsupported);
+        }
+        if !code.belongs_to(self) {
+            return Err(Error::InvalidMetadata(
+                "Draw code belongs to another context",
+            ));
+        }
+        if image.info.usage & gpu_raw::GPU_IMAGE_USAGE_TRANSFER_DST == 0 {
+            return Err(Error::Unsupported);
+        }
+        if coefficients.len() > wire::MAX_COEFFICIENT_BYTES {
+            return Err(Error::InvalidSize);
+        }
+        let clear = wire::ClearCommand {
+            image_token: self.attachment_token(Kind::Image, image.attachment_key)?,
+            rect: wire::ClearRect {
+                x: rect.x(),
+                y: rect.y(),
+                width: rect.width(),
+                height: rect.height(),
+            },
+            rgba: clear_rgba,
+        };
+        clear
+            .validate_extent(image.width(), image.height())
+            .map_err(|_| Error::InvalidMetadata("AGX Draw image bounds/clear color"))?;
+        let mut command = wire::DrawCommand {
+            clear,
+            code_token: code.attachment_token()?,
+            code_offset: code.offset(),
+            code_length: code.byte_len(),
+            first_vertex,
+            vertex_count,
+            metadata: *metadata,
+            coefficients: [0; wire::MAX_COEFFICIENT_BYTES],
+            coefficient_length: coefficients.len() as u32,
+        };
+        command.coefficients[..coefficients.len()].copy_from_slice(coefficients);
+        let mut bytes = [0; wire::DRAW_PACKET_SIZE];
+        // The parent-owned encoder validates the complete metadata/CF contract
+        // before the first native submission or any device mutation.
+        wire::encode_draw(&mut bytes, &command)
+            .map_err(|_| Error::InvalidMetadata("AGX Draw command metadata"))?;
         self.queue
             .as_ref()
             .ok_or(Error::Unsupported)?

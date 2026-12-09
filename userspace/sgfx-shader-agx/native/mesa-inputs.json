@@ -1,0 +1,24 @@
+{
+  "revision": "335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb",
+  "files": {
+    "meson.build": "fa95dd495af2125ce918f2bbffeed03c6211e533a212bce13fc5c1da1c67037c",
+    "src/asahi/meson.build": "86770780b02aa0fb909ad394f0b5a895f10f4a19e724a0fc7ce676357ee61896",
+    "src/asahi/compiler/meson.build": "ac2c407d55dfee4964271abd40a2b06f6f21fd82814259aad3a249e17262efda",
+    "src/asahi/compiler/agx_compile.c": "1a5b056a18ffdd1fa6d3813129221e0ead2bf114c794844bbc14bdcd5ebc0c27",
+    "src/asahi/compiler/agx_compile.h": "9334cc66e0a7eee2c8a5e28b3a76ca06f6b2914f95b531537aef6a9bf764495a",
+    "src/asahi/lib/agx_nir_lower_uvs.c": "41460cc5b63f23bc27816af15ea9bf068f602cd962e9ae009fe9790b329c5c9d",
+    "src/compiler/nir/nir_constant_expressions.py": "51e8fc55fe5ca7623b04b005bfb3185857356533ed9fe9b5d81c99573b73fb22",
+    "src/c11/impl/threads_posix.c": "61a87567a935f9a9b0b9bb69ea08226f88c292b4b6caa439e9bf7824cb93b29b",
+    "src/util/meson.build": "422a8246336475c6374799fbc400795238001ed0ded4eaf90e33492273b5465e",
+    "src/util/u_thread.c": "4e9c00142f604b578fc179e5fdb86dbea777ca275a08e491d91891aa0cc3d0b6",
+    "src/util/u_thread.h": "70b79a3a2727e587f8d3e20ceaa0866e8cbe04b1b0f683be32b1129975fc3039",
+    "src/util/os_misc.c": "8d7b8db04739d81e482d353b50307114ea7637654d2f7cd0716dffcd98728271",
+    "src/util/os_misc.h": "721cec97e4a28c372cbdaf272e3f1c3cde045778da0e174ebb46e01ec57eb719",
+    "src/util/memstream.c": "715794f6a93b8211768dc389cf8763387bcc4577292cbc38f77b60214139b751",
+    "src/util/memstream.h": "2fe3691c7f616e76469d541bf8a2a4c12a643acc5050db2d2c545864afa53a6e",
+    "src/util/detect_os.h": "20ef7b831320956ac6ac44b96b20d2b47be6d2df945439acf90ef27b1c1ee7ea",
+    "src/util/u_endian.h": "bf02a7d0e9984cf41e046e559e6c343b972031abaa8ecc253e4c641caa2112ea",
+    "include/drm-uapi/asahi_drm.h": "69fe416b7294dfec4794217bd11379effd53caff4e86010bb803f1b34bdf5e89",
+    "include/drm-uapi/drm.h": "1617ef3ed0c0ceb7c1d37f828d529306478313c4363c0d6d597e11503e025f07"
+  }
+}

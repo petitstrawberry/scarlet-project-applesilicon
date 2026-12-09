@@ -3,8 +3,23 @@
 version = 4
 
 [[package]]
+name = "agx-shader-pack"
+version = "0.1.0"
+
+[[package]]
 name = "agx-submit-wire"
 version = "0.1.0"
+dependencies = [
+ "agx-shader-pack",
+]
+
+[[package]]
+name = "framebuffer"
+version = "1.0.0"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+dependencies = [
+ "scarlet-os",
+]
 
 [[package]]
 name = "gpu-raw"
@@ -42,6 +57,7 @@ name = "sgfx-agx-smoke"
 version = "0.1.0"
 dependencies = [
  "agx-submit-wire",
+ "framebuffer",
  "gpu-raw",
  "scarlet-os",
  "sgfx-backend-abi 1.0.0 (git+https://github.com/petitstrawberry/sgfx?rev=22c0ce20ae5d86869da7ac7c612028163c069010)",

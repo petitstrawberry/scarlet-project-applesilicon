@@ -1,4 +1,5 @@
 use crate::boundary::ir_error;
+use crate::programmable::{self, Draw, Pass, PipelineCache};
 use agx_submit_wire::native::MAX_CLEAR_DIMENSION;
 use sgfx_backend_abi as abi;
 use sgfx_core::ir;
@@ -11,6 +12,28 @@ pub(crate) trait Transport {
     type Image;
     type Buffer;
     type Import;
+    type Program;
+    fn supports_draw(&self) -> bool {
+        false
+    }
+    fn compile_pipeline(
+        &self,
+        _: &ir::ShaderModuleDesc,
+        _: &str,
+        _: &ir::ShaderModuleDesc,
+        _: &str,
+    ) -> Result<Self::Program, i32> {
+        Err(abi::UNSUPPORTED)
+    }
+    fn draw(
+        &self,
+        _: &mut Self::Image,
+        _: &Self::Program,
+        _: [f32; 4],
+        _: Draw,
+    ) -> Result<(), i32> {
+        Err(abi::UNSUPPORTED)
+    }
     fn supports_upload(&self) -> bool;
     fn supports_readback(&self) -> bool;
     fn supports_clear(&self) -> bool;
@@ -48,6 +71,7 @@ pub(crate) struct Engine<T: Transport> {
     revision: u64,
     textures: Vec<Texture<T::Image>>,
     buffers: Vec<Buffer<T::Buffer>>,
+    programs: PipelineCache<T::Program>,
     pub(crate) transport: T,
     pub(crate) poisoned: bool,
 }
@@ -156,6 +180,7 @@ impl<T: Transport> Engine<T> {
             revision,
             textures: Vec::new(),
             buffers: Vec::new(),
+            programs: PipelineCache::new(),
             transport,
             poisoned: false,
         };
@@ -305,27 +330,27 @@ impl<T: Transport> Engine<T> {
             let commands = unsafe { ir::CommandBuffer::from_abi(&self.table, self.source, batch) }
                 .map_err(ir_error)?;
             let mut reader = commands.command_reader();
-            let mut pass_open = false;
+            let mut pass: Option<Pass> = None;
             while let Some(command) = reader.next_command().map_err(ir_error)? {
                 match command {
-                    ir::Command::BeginRenderPass(pass) => {
-                        if pass_open {
+                    ir::Command::BeginRenderPass(desc) => {
+                        if pass.is_some() {
                             return Err(abi::INVALID);
                         }
                         if !self.transport.supports_clear() {
                             return Err(abi::UNSUPPORTED);
                         }
-                        clear_pass(&self.table, *pass)?;
-                        pass_open = true;
+                        let rgba = clear_pass(&self.table, *desc)?;
+                        let texture = self.table.texture(desc.target()).map_err(ir_error)?;
+                        pass = Some(Pass::new(desc.target().id(), texture.extent(), rgba));
                     }
                     ir::Command::EndRenderPass => {
-                        if !pass_open {
+                        if pass.take().is_none() {
                             return Err(abi::INVALID);
                         }
-                        pass_open = false;
                     }
                     ir::Command::WriteTexture { texture, write } => {
-                        if pass_open {
+                        if pass.is_some() {
                             return Err(abi::INVALID);
                         }
                         if !self.transport.supports_upload() {
@@ -351,7 +376,7 @@ impl<T: Transport> Engine<T> {
                         offset,
                         data,
                     } => {
-                        if pass_open {
+                        if pass.is_some() {
                             return Err(abi::INVALID);
                         }
                         let desc = self.table.buffer(*buffer).map_err(ir_error)?;
@@ -365,20 +390,58 @@ impl<T: Transport> Engine<T> {
                             return Err(abi::INVALID);
                         }
                     }
-                    // A clear-only native job does not establish support for
-                    // pipelines, draws, partial render areas or shader programs.
+                    ir::Command::SetProgrammablePipeline(pipeline) => {
+                        if !self.transport.supports_draw() {
+                            return Err(abi::UNSUPPORTED);
+                        }
+                        let active = pass.as_mut().ok_or(abi::INVALID)?;
+                        let desc = self
+                            .table
+                            .programmable_render_pipeline_shared(*pipeline)
+                            .map_err(ir_error)?;
+                        programmable::validate_pipeline(&desc)?;
+                        active.select(pipeline.id());
+                    }
+                    ir::Command::Draw {
+                        vertex_count,
+                        first_vertex,
+                    } => {
+                        pass.as_mut()
+                            .ok_or(abi::INVALID)?
+                            .draw(*vertex_count, *first_vertex)?;
+                    }
+                    ir::Command::DrawInstanced {
+                        vertex_count,
+                        first_vertex,
+                        instance_count: 1,
+                        first_instance: 0,
+                    } => {
+                        pass.as_mut()
+                            .ok_or(abi::INVALID)?
+                            .draw(*vertex_count, *first_vertex)?;
+                    }
+                    ir::Command::SetViewport(viewport) => {
+                        pass.as_ref().ok_or(abi::INVALID)?.viewport(*viewport)?;
+                    }
+                    ir::Command::SetScissor(scissor) => {
+                        pass.as_ref().ok_or(abi::INVALID)?.scissor(*scissor)?;
+                    }
                     _ => return Err(abi::UNSUPPORTED),
                 }
             }
-            if pass_open {
+            if pass.is_some() {
                 return Err(abi::INVALID);
             }
             // Prepare the complete resource set before any upload. This pass
             // borrows just the table field, leaving the independent caches mutable.
             let mut reader = commands.command_reader();
+            let mut pipeline = None;
             while let Some(command) = reader.next_command().map_err(ir_error)? {
                 match command {
                     ir::Command::WriteTexture { .. } | ir::Command::BeginRenderPass(_) => {
+                        if matches!(command, ir::Command::BeginRenderPass(_)) {
+                            pipeline = None;
+                        }
                         let texture = match command {
                             ir::Command::WriteTexture { texture, .. } => *texture,
                             ir::Command::BeginRenderPass(pass) => pass.target(),
@@ -398,7 +461,18 @@ impl<T: Transport> Engine<T> {
                             });
                         }
                     }
-                    ir::Command::EndRenderPass => {}
+                    ir::Command::EndRenderPass
+                    | ir::Command::SetScissor(_)
+                    | ir::Command::SetViewport(_) => {}
+                    ir::Command::SetProgrammablePipeline(value) => {
+                        pipeline = Some(value.id());
+                    }
+                    ir::Command::Draw { .. } | ir::Command::DrawInstanced { .. } => {
+                        let id = pipeline.ok_or(abi::INVALID)?;
+                        self.programs.prepare(&self.table, id, |vs, ve, fs, fe| {
+                            self.transport.compile_pipeline(vs, ve, fs, fe)
+                        })?;
+                    }
                     ir::Command::WriteBuffer { buffer, .. } => {
                         let id = buffer.id();
                         let desc = self.table.buffer(*buffer).map_err(ir_error)?;
@@ -416,18 +490,45 @@ impl<T: Transport> Engine<T> {
             let mut reader = commands.command_reader();
             while let Some(command) = reader.next_command().map_err(ir_error)? {
                 match command {
-                    ir::Command::BeginRenderPass(pass) => {
-                        let rgba = clear_pass(&self.table, *pass)?;
+                    ir::Command::BeginRenderPass(desc) => {
+                        let rgba = clear_pass(&self.table, *desc)?;
+                        let texture = self.table.texture(desc.target()).map_err(ir_error)?;
+                        pass = Some(Pass::new(desc.target().id(), texture.extent(), rgba));
+                    }
+                    ir::Command::SetProgrammablePipeline(pipeline) => {
+                        pass.as_mut().ok_or(abi::INVALID)?.select(pipeline.id());
+                    }
+                    ir::Command::Draw {
+                        vertex_count,
+                        first_vertex,
+                    }
+                    | ir::Command::DrawInstanced {
+                        vertex_count,
+                        first_vertex,
+                        ..
+                    } => {
+                        pass.as_mut()
+                            .ok_or(abi::INVALID)?
+                            .draw(*vertex_count, *first_vertex)?;
+                    }
+                    ir::Command::SetScissor(_) | ir::Command::SetViewport(_) => {}
+                    ir::Command::EndRenderPass => {
+                        let active = pass.take().ok_or(abi::INVALID)?;
                         let image = &mut self
                             .textures
                             .iter_mut()
-                            .find(|r| r.id == pass.target().id())
+                            .find(|r| r.id == active.target)
                             .ok_or(abi::INVALID)?
                             .image;
-                        changed = true;
-                        self.transport.clear(image, rgba)?;
+                        if let Some(draw) = active.draw {
+                            let program = self.programs.get(draw.pipeline)?;
+                            changed = true;
+                            self.transport.draw(image, program, active.clear, draw)?;
+                        } else {
+                            changed = true;
+                            self.transport.clear(image, active.clear)?;
+                        }
                     }
-                    ir::Command::EndRenderPass => {}
                     ir::Command::WriteTexture { texture, write } => {
                         let image = &mut self
                             .textures

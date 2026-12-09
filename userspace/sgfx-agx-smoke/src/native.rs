@@ -130,7 +130,7 @@ fn readback_bytes(
 
 // Read-only capability probe. All resource operations and clear jobs below
 // still go through the dynamically loaded SGFX plugin, never a second backend.
-fn require_gpu_clear(path: &str) -> Result<()> {
+fn require_gpu_clear(path: &str, draw: bool) -> Result<()> {
     let gpu = gpu_raw::Gpu::open(path).map_err(|e| format!("clear capability open: {e:?}"))?;
     let info = gpu
         .query_info()
@@ -139,7 +139,14 @@ fn require_gpu_clear(path: &str) -> Result<()> {
         | gpu_raw::GPU_EXECUTION_SUPPORT_IMAGE_UPLOAD
         | gpu_raw::GPU_EXECUTION_SUPPORT_IMAGE_READBACK
         | gpu_raw::GPU_EXECUTION_SUPPORT_QUEUE;
-    let features = wire::LINEAR_BGRA_TRANSFER | wire::GPU_CLEAR_JOB;
+    let features = wire::LINEAR_BGRA_TRANSFER
+        | wire::GPU_CLEAR_JOB
+        | if draw { wire::GPU_DRAW_JOB } else { 0 };
+    let packet_size = if info.backend_feature_bits & wire::GPU_DRAW_JOB != 0 {
+        wire::DRAW_PACKET_SIZE
+    } else {
+        wire::CLEAR_PACKET_SIZE
+    };
     if info.abi_version != gpu_raw::GPU_ABI_VERSION
         || info.result != gpu_raw::GPU_RESULT_SUCCESS
         || info.reserved != 0
@@ -148,7 +155,7 @@ fn require_gpu_clear(path: &str) -> Result<()> {
         || info.backend_info_len as usize > info.backend_info.len()
         || info.device_state != gpu_raw::GPU_DEVICE_STATE_READY
         || info.execution_support & support != support
-        || info.max_opaque_command_size != wire::CLEAR_PACKET_SIZE as u32
+        || info.max_opaque_command_size != packet_size as u32
         || info.backend_feature_bits & features != features
     {
         return Err(format!(
@@ -185,6 +192,11 @@ fn require_gpu_clear(path: &str) -> Result<()> {
     log(format_args!(
         "SGFX_AGX_SMOKE_GPU_CLEAR_CAP_OK features={actual:#x}\n"
     ));
+    if draw {
+        log(format_args!(
+            "SGFX_AGX_SMOKE_GPU_DRAW_CAP_OK features={actual:#x}\n"
+        ));
+    }
     Ok(())
 }
 fn inspect_image(session: &Owned<'_>, slot: u32) -> Result<()> {
@@ -250,8 +262,8 @@ pub(crate) fn inspect_extent_image(
 pub fn run() -> Result<()> {
     let options = crate::options::Options::parse(std::env::args().skip(1))?;
     let path = options.device.as_str();
-    if options.clear || options.sweep {
-        require_gpu_clear(path)?;
+    if options.clear || options.sweep || options.draw || options.present_clear {
+        require_gpu_clear(path, options.draw)?;
     }
     let manifest = discover(
         &[options.directory],
@@ -278,7 +290,7 @@ pub fn run() -> Result<()> {
     let context = object(api, "context create", api.drop_context, |out| unsafe {
         (api.create_context)(device.raw, out)
     })?;
-    let scene = if options.clear || options.sweep {
+    let scene = if options.clear || options.sweep || options.draw || options.present_clear {
         Scene::new_clear()
     } else {
         Scene::new()
@@ -366,6 +378,20 @@ pub fn run() -> Result<()> {
     }
     if options.sweep {
         retained_receipt = crate::sweep::run(&session, &scene.table)?;
+    }
+    if options.draw {
+        retained_receipt = crate::draw::run(&session, &scene.table, scene.image)?;
+    }
+    if options.present_clear || options.present {
+        if caps & abi::PRESENTATION == 0 {
+            return Err("native SGFX PRESENTATION capability absent".into());
+        }
+        if options.present_clear {
+            retained_receipt = crate::presentation::run(&session, &scene.table, false)?;
+        }
+        if options.present {
+            retained_receipt = crate::presentation::run(&session, &scene.table, true)?;
+        }
     }
     scene
         .table

@@ -5,6 +5,7 @@
 
 mod boundary;
 mod engine;
+mod programmable;
 mod runtime;
 mod transport;
 

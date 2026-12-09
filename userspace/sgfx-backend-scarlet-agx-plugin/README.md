@@ -18,8 +18,13 @@ Implemented operations:
 
 The adapter advertises only native image upload/readback capabilities that the
 admitted context actually reports. Clear-only execution does not set SGFX's broad
-`RENDERING` capability. Presentation, asynchronous submission, draws, pipelines,
-shader programs and compute dispatch remain unsupported. A batch containing any
+`RENDERING` capability. PRESENTATION additionally requires the native kernel
+presentation bit and a successfully queried, supported BGRA display canvas. The
+image callback exports a real owning native GPU image duplicate with PRESENTABLE
+usage; presentation uses the official display API outside this ABI table, without
+pixel copies. Asynchronous SGFX submission and compute remain unsupported. The
+default build supports clear/transfer and admitted image export; the optional
+programmable path is described below. A batch containing any
 unsupported operation is rejected before native allocations or pixel/buffer
 mutation. No software rendering fallback is provided.
 
@@ -74,3 +79,37 @@ establish hardware execution or rendering support.
 
 The boundary validation follows the Scarlet Maxwell SGFX plugin in
 `scarlet-project-switch` (petitstrawberry, GPL-2.0-only).
+
+## Programmable Draw
+
+`--features programmable` links `sgfx-shader-agx` with the real source-built Mesa
+compiler. It also requires the negotiated native `GPU_DRAW_JOB` feature. Enabling
+this Cargo feature alone does not prove GPU execution or add broad SGFX capability
+flags. The caller's WGSL/SPIR-V and selected vertex/fragment entry names are passed
+to the compiler unchanged; there is no fixed shader substitution or CPU renderer.
+
+The first native contract admits one non-indexed, single-instance TriangleList
+Draw per full BGRA8 clear/store pass, replace blending, all color channels, no
+culling or depth, no vertex buffers, bindings or push constants. Explicit viewport
+and scissor must equal the full image. The compiler independently validates its
+supported shader interfaces. Whole-batch preflight rejects unsupported state and
+the native vertex-count limit before allocation, compilation or prior uploads.
+
+At EndRenderPass the plugin submits the requested clear and Draw as one GPU job.
+An empty pass retains the existing clear operation. Program preparation occurs
+before execution; compiler failure permits retry without applying earlier pixel
+or buffer uploads. A native mutation failure poisons the session.
+
+At SGFX revision `040dbb5`, program identities are immutable, append-only,
+table-qualified indices, bounded to 256 definitions. The cache uses the complete
+pipeline ID. The public shader getter copies a module on a cold miss only; a
+combined VS/FS module is copied once. Hot Draws borrow the cached program without
+source lookup/copy, compilation, code upload or pipeline-state allocation. Each
+program owns its non-CPU-visible CodeBuffer, context, metadata and coefficient
+bytes. The fixed 512-byte stack packet carries metadata and bounded coefficients,
+with no code payload or userspace GPU address. Existing receipt allocation remains
+per submission. Hardware evidence is recorded separately from host dispatch tests.
+
+```sh
+cargo clippy --manifest-path userspace/sgfx-backend-scarlet-agx-plugin/Cargo.toml --all-targets --features programmable -- -D warnings
+```

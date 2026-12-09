@@ -1,6 +1,9 @@
 pub struct Options {
     pub clear: bool,
     pub sweep: bool,
+    pub draw: bool,
+    pub present: bool,
+    pub present_clear: bool,
     pub device: String,
     pub directory: String,
 }
@@ -9,6 +12,9 @@ impl Options {
         let mut result = Self {
             clear: false,
             sweep: false,
+            draw: false,
+            present: false,
+            present_clear: false,
             device: "/dev/gpu0".into(),
             directory: "/lib/sgfx".into(),
         };
@@ -18,9 +24,15 @@ impl Options {
                 result.clear = true;
             } else if arg == "--sweep" && !result.sweep {
                 result.sweep = true;
+            } else if arg == "--draw" && !result.draw {
+                result.draw = true;
+            } else if arg == "--present" && !result.present {
+                result.present = true;
+            } else if arg == "--present-clear" && !result.present_clear {
+                result.present_clear = true;
             } else if arg.starts_with('-') || positional == 2 {
                 return Err(
-                    "usage: sgfx-agx-smoke [--clear] [--sweep] [/dev/gpu0] [/lib/sgfx]".into(),
+                    "usage: sgfx-agx-smoke [--clear] [--sweep] [--draw] [--present] [--present-clear] [/dev/gpu0] [/lib/sgfx]".into(),
                 );
             } else {
                 match positional {
@@ -30,6 +42,7 @@ impl Options {
                 positional += 1;
             }
         }
+        result.draw |= result.present;
         Ok(result)
     }
 }
@@ -60,5 +73,17 @@ mod tests {
         let both = parse(&["--clear", "--sweep"]).unwrap();
         assert!(both.sweep && both.clear);
         assert!(parse(&["--sweep", "--sweep"]).is_err());
+    }
+    #[test]
+    fn present_clear_never_enables_or_claims_programmable_draw() {
+        let clear = parse(&["--present-clear"]).unwrap();
+        assert!(clear.present_clear);
+        assert!(!clear.draw && !clear.present);
+        let draw = parse(&["--present"]).unwrap();
+        assert!(draw.present && draw.draw && !draw.present_clear);
+        let both = parse(&["--present-clear", "--present"]).unwrap();
+        assert!(both.present_clear && both.present && both.draw);
+        assert!(parse(&["--present-clear", "--present-clear"]).is_err());
+        assert!(parse(&["--draw", "--draw"]).is_err());
     }
 }

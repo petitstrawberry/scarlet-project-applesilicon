@@ -1,0 +1,22 @@
+[package]
+name = "sgfx-shader-agx"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[features]
+default = []
+# Requires the source-built Mesa archive; never substitutes fixed shader code.
+mesa = []
+
+[dependencies]
+agx-shader-pack = { path = "../../shared/agx-shader-pack" }
+naga = { version = "24", features = ["wgsl-in", "spv-in", "spv-out"] }
+
+[profile.release]
+debug = false
+
+[[bin]]
+name = "sgfx-agx-compiler-check"
+path = "src/bin/check.rs"
+required-features = ["mesa"]

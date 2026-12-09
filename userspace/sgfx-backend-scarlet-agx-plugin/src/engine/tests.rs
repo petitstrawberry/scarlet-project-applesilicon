@@ -4,6 +4,8 @@ use std::{
     rc::Rc,
 };
 
+type RecordedDraw = (usize, [f32; 4], u32, u32);
+
 #[derive(Default)]
 struct State {
     allocations: Cell<usize>,
@@ -14,6 +16,12 @@ struct State {
     fail_allocation: Cell<usize>,
     fail_write: Cell<bool>,
     clear_enabled: Cell<bool>,
+    draw_enabled: Cell<bool>,
+    compilations: Cell<usize>,
+    fail_compile: Cell<bool>,
+    programs_dropped: Cell<usize>,
+    compiler_inputs: RefCell<Vec<(String, String, String, bool)>>,
+    draws: RefCell<Vec<RecordedDraw>>,
     clears: RefCell<Vec<[f32; 4]>>,
     operations: RefCell<Vec<&'static str>>,
 }
@@ -23,6 +31,17 @@ struct Image {
     bytes: RefCell<Vec<u8>>,
 }
 struct Import(Rc<State>);
+struct Program {
+    state: Rc<State>,
+    number: usize,
+}
+impl Drop for Program {
+    fn drop(&mut self) {
+        self.state
+            .programs_dropped
+            .set(self.state.programs_dropped.get() + 1);
+    }
+}
 impl Drop for Import {
     fn drop(&mut self) {
         self.0.imports_dropped.set(self.0.imports_dropped.get() + 1);
@@ -32,6 +51,57 @@ impl Transport for Fake {
     type Image = Image;
     type Buffer = Vec<u8>;
     type Import = Import;
+    type Program = Program;
+    fn supports_draw(&self) -> bool {
+        self.0.draw_enabled.get()
+    }
+    fn compile_pipeline(
+        &self,
+        vertex: &ir::ShaderModuleDesc,
+        ve: &str,
+        fragment: &ir::ShaderModuleDesc,
+        fe: &str,
+    ) -> Result<Program, i32> {
+        let n = self.0.compilations.get() + 1;
+        self.0.compilations.set(n);
+        let ir::ShaderSource::Wgsl(source) = vertex.source() else {
+            panic!("spy expects WGSL")
+        };
+        self.0.compiler_inputs.borrow_mut().push((
+            source.clone(),
+            ve.into(),
+            fe.into(),
+            core::ptr::eq(vertex, fragment),
+        ));
+        if self.0.fail_compile.get() {
+            return Err(abi::UNSUPPORTED);
+        }
+        Ok(Program {
+            state: self.0.clone(),
+            number: n,
+        })
+    }
+    fn draw(
+        &self,
+        _: &mut Image,
+        program: &Program,
+        clear: [f32; 4],
+        draw: Draw,
+    ) -> Result<(), i32> {
+        // Native dispatch spy, not shader compilation or CPU rasterization.
+        self.0.operations.borrow_mut().push("draw");
+        self.0.draws.borrow_mut().push((
+            program.number,
+            clear,
+            draw.vertex_count,
+            draw.first_vertex,
+        ));
+        if self.0.fail_write.get() {
+            Err(abi::DEVICE_LOST)
+        } else {
+            Ok(())
+        }
+    }
     fn supports_upload(&self) -> bool {
         true
     }
@@ -738,4 +808,435 @@ fn clear_wire_dimension_limit_rejects_before_prior_transfer() {
     );
     assert_eq!(state.allocations.get(), 0);
     assert!(state.operations.borrow().is_empty());
+}
+
+// Actual application shader text is passed unchanged to the compiler contract.
+// The host transport only records dispatch; hardware pixel evidence is separate.
+const APPLICATION_SHADER: &str = r#"
+struct Out { @builtin(position) position: vec4<f32>, @location(0) color: vec4<f32> }
+@vertex fn app_vertex(@builtin(vertex_index) index: u32) -> Out {
+    var positions = array<vec2<f32>, 3>(vec2(-0.8, -0.6), vec2(0.7, -0.5), vec2(0.0, 0.9));
+    var out: Out;
+    out.position = vec4(positions[index % 3u], 0.0, 1.0);
+    out.color = vec4(0.2, 0.7, 0.4, 1.0);
+    return out;
+}
+@fragment fn app_fragment(@location(0) color: vec4<f32>) -> @location(0) vec4<f32> {
+    return color;
+}
+"#;
+
+fn programmable_desc(table: &ir::ResourceTable) -> ir::ProgrammableRenderPipelineDesc {
+    let module = table
+        .define_shader_module(ir::ShaderModuleDesc::wgsl(APPLICATION_SHADER.into()).unwrap())
+        .unwrap();
+    ir::ProgrammableRenderPipelineDesc::new(
+        ir::ShaderEntryPoint::new(module, ir::ShaderStage::Vertex, "app_vertex".into()).unwrap(),
+        ir::ShaderEntryPoint::new(module, ir::ShaderStage::Fragment, "app_fragment".into())
+            .unwrap(),
+        ir::PipelineLayoutDesc::new(vec![]).unwrap(),
+        ir::TextureFormat::Bgra8Unorm,
+        None,
+        ir::PrimitiveTopology::TriangleList,
+        ir::BlendState::REPLACE,
+        ir::RasterState::new(ir::CullMode::None, ir::FrontFace::CounterClockwise),
+    )
+    .unwrap()
+}
+fn draw_state() -> Rc<State> {
+    let state = Rc::new(State::default());
+    state.clear_enabled.set(true);
+    state.draw_enabled.set(true);
+    state
+}
+
+#[test]
+fn application_draw_compiles_once_and_combines_clear_without_a_pixel_upload() {
+    let table = ir::ResourceTable::new();
+    table.enable_abi_commands();
+    let target = clear_target(&table);
+    let pipeline = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let rgba = [0.15, 0.25, 0.35, 1.0];
+    let mut encoder = ir::CommandEncoder::new(&table);
+    for first in [0, 3] {
+        let mut render = encoder
+            .begin_render_pass(pass(
+                &table,
+                target,
+                ir::Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]).unwrap(),
+            ))
+            .unwrap();
+        render.set_programmable_pipeline(pipeline).unwrap();
+        render
+            .set_viewport(ir::Viewport::new(0.0, 0.0, 2.0, 2.0, 0.0, 1.0).unwrap())
+            .unwrap();
+        render
+            .set_scissor(Some(ir::PixelRect::new(0, 0, 2, 2).unwrap()))
+            .unwrap();
+        render.draw(3, first).unwrap();
+        render.end().unwrap();
+    }
+    let commands = encoder.finish().unwrap();
+    let state = draw_state();
+    let mut e = engine(&table, state.clone());
+    for _ in 0..2 {
+        unsafe { e.execute(batch(&commands)) }.unwrap();
+    }
+    assert_eq!(state.compilations.get(), 1);
+    assert_eq!(
+        &*state.compiler_inputs.borrow(),
+        &[(
+            APPLICATION_SHADER.into(),
+            "app_vertex".into(),
+            "app_fragment".into(),
+            true
+        )]
+    );
+    assert_eq!(
+        &*state.draws.borrow(),
+        &[
+            (1, rgba, 3, 0),
+            (1, rgba, 3, 3),
+            (1, rgba, 3, 0),
+            (1, rgba, 3, 3)
+        ]
+    );
+    assert_eq!(&*state.operations.borrow(), &["draw"; 4]);
+    assert!(state.clears.borrow().is_empty());
+    assert_eq!(state.writes.get(), 0);
+    assert_eq!(state.allocations.get(), 1);
+    drop(e);
+    assert_eq!(state.programs_dropped.get(), 1);
+}
+
+#[test]
+fn second_draw_rejects_whole_batch_before_compile_allocation_or_prior_write() {
+    let table = ir::ResourceTable::new();
+    table.enable_abi_commands();
+    let target = clear_target(&table);
+    let buffer = table
+        .define_buffer(ir::BufferDesc::new(4, ir::BufferUsage::COPY_DST).unwrap())
+        .unwrap();
+    let pipeline = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let mut encoder = ir::CommandEncoder::new(&table);
+    encoder.write_buffer(buffer, 0, &[1, 2, 3, 4]).unwrap();
+    let mut render = encoder
+        .begin_render_pass(pass(
+            &table,
+            target,
+            ir::Color::rgba(0.0, 0.0, 0.0, 1.0).unwrap(),
+        ))
+        .unwrap();
+    render.set_programmable_pipeline(pipeline).unwrap();
+    render.draw(3, 0).unwrap();
+    render.draw(3, 3).unwrap();
+    render.end().unwrap();
+    let commands = encoder.finish().unwrap();
+    let state = draw_state();
+    let mut e = engine(&table, state.clone());
+    assert_eq!(
+        unsafe { e.execute(batch(&commands)) },
+        Err(Failure {
+            code: abi::UNSUPPORTED,
+            changed: false
+        })
+    );
+    assert_eq!(state.compilations.get(), 0);
+    assert_eq!(state.allocations.get(), 0);
+    assert!(state.operations.borrow().is_empty());
+}
+
+#[test]
+fn compiler_rejection_keeps_prior_upload_untouched_and_allows_retry() {
+    let table = ir::ResourceTable::new();
+    table.enable_abi_commands();
+    let target = clear_target(&table);
+    let buffer = table
+        .define_buffer(ir::BufferDesc::new(4, ir::BufferUsage::COPY_DST).unwrap())
+        .unwrap();
+    let pipeline = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let mut encoder = ir::CommandEncoder::new(&table);
+    encoder.write_buffer(buffer, 0, &[1, 2, 3, 4]).unwrap();
+    let mut render = encoder
+        .begin_render_pass(pass(
+            &table,
+            target,
+            ir::Color::rgba(0.0, 0.0, 0.0, 1.0).unwrap(),
+        ))
+        .unwrap();
+    render.set_programmable_pipeline(pipeline).unwrap();
+    render.draw(3, 0).unwrap();
+    render.end().unwrap();
+    let commands = encoder.finish().unwrap();
+    let state = draw_state();
+    state.fail_compile.set(true);
+    let mut e = engine(&table, state.clone());
+    assert_eq!(
+        unsafe { e.execute(batch(&commands)) },
+        Err(Failure {
+            code: abi::UNSUPPORTED,
+            changed: false
+        })
+    );
+    assert!(state.operations.borrow().is_empty());
+    assert!(!e.poisoned);
+    state.fail_compile.set(false);
+    unsafe { e.execute(batch(&commands)) }.unwrap();
+    unsafe { e.execute(batch(&commands)) }.unwrap();
+    assert_eq!(state.compilations.get(), 2); // failed entry was not cached
+    assert_eq!(
+        &*state.operations.borrow(),
+        &["write", "draw", "write", "draw"]
+    );
+}
+
+#[test]
+fn draw_failure_is_partial_and_keeps_program_owner_until_session_drop() {
+    let table = ir::ResourceTable::new();
+    table.enable_abi_commands();
+    let target = clear_target(&table);
+    let pipeline = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let mut encoder = ir::CommandEncoder::new(&table);
+    let mut render = encoder
+        .begin_render_pass(pass(
+            &table,
+            target,
+            ir::Color::rgba(0.0, 0.0, 0.0, 1.0).unwrap(),
+        ))
+        .unwrap();
+    render.set_programmable_pipeline(pipeline).unwrap();
+    render.draw(3, 0).unwrap();
+    render.end().unwrap();
+    let commands = encoder.finish().unwrap();
+    let state = draw_state();
+    state.fail_write.set(true);
+    let mut e = engine(&table, state.clone());
+    assert_eq!(
+        unsafe { e.execute(batch(&commands)) },
+        Err(Failure {
+            code: abi::DEVICE_LOST,
+            changed: true
+        })
+    );
+    assert_eq!(state.programs_dropped.get(), 0);
+    assert_eq!(
+        unsafe { e.execute(batch(&commands)) },
+        Err(Failure {
+            code: abi::DEVICE_LOST,
+            changed: false
+        })
+    );
+    assert_eq!(state.draws.borrow().len(), 1);
+    drop(e);
+    assert_eq!(state.programs_dropped.get(), 1);
+}
+
+#[test]
+fn unsupported_viewport_or_instancing_cannot_apply_preceding_clear() {
+    for kind in 0..3 {
+        let table = ir::ResourceTable::new();
+        table.enable_abi_commands();
+        let target = clear_target(&table);
+        let pipeline = table
+            .define_programmable_render_pipeline(programmable_desc(&table))
+            .unwrap();
+        let mut encoder = ir::CommandEncoder::new(&table);
+        encoder
+            .begin_render_pass(pass(
+                &table,
+                target,
+                ir::Color::rgba(1.0, 0.0, 0.0, 1.0).unwrap(),
+            ))
+            .unwrap()
+            .end()
+            .unwrap();
+        let mut render = encoder
+            .begin_render_pass(pass(
+                &table,
+                target,
+                ir::Color::rgba(0.0, 0.0, 0.0, 1.0).unwrap(),
+            ))
+            .unwrap();
+        render.set_programmable_pipeline(pipeline).unwrap();
+        match kind {
+            0 => render
+                .set_viewport(ir::Viewport::new(0.0, 0.0, 1.0, 2.0, 0.0, 1.0).unwrap())
+                .unwrap(),
+            1 => render
+                .set_scissor(Some(ir::PixelRect::new(0, 0, 1, 2).unwrap()))
+                .unwrap(),
+            _ => {}
+        }
+        render
+            .draw_instanced(3, 0, if kind == 2 { 2 } else { 1 }, 0)
+            .unwrap();
+        render.end().unwrap();
+        let commands = encoder.finish().unwrap();
+        let state = draw_state();
+        let mut e = engine(&table, state.clone());
+        assert_eq!(
+            unsafe { e.execute(batch(&commands)) },
+            Err(Failure {
+                code: abi::UNSUPPORTED,
+                changed: false
+            })
+        );
+        assert!(state.operations.borrow().is_empty());
+        assert_eq!(state.compilations.get(), 0);
+        assert_eq!(state.allocations.get(), 0);
+    }
+}
+
+#[test]
+fn recorded_draw_keeps_its_pipeline_when_later_state_selects_an_unused_one() {
+    let table = ir::ResourceTable::new();
+    table.enable_abi_commands();
+    let target = clear_target(&table);
+    let first = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let unused = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let mut encoder = ir::CommandEncoder::new(&table);
+    let mut render = encoder
+        .begin_render_pass(pass(
+            &table,
+            target,
+            ir::Color::rgba(0.0, 0.0, 0.0, 1.0).unwrap(),
+        ))
+        .unwrap();
+    render.set_programmable_pipeline(first).unwrap();
+    render.draw(3, 0).unwrap();
+    render.set_programmable_pipeline(unused).unwrap();
+    render.end().unwrap();
+    let commands = encoder.finish().unwrap();
+    let state = draw_state();
+    let mut e = engine(&table, state.clone());
+    unsafe { e.execute(batch(&commands)) }.unwrap();
+    assert_eq!(state.compilations.get(), 1);
+    assert_eq!(state.draws.borrow()[0].0, 1);
+}
+
+#[test]
+fn native_vertex_bound_rejects_before_a_preceding_upload_or_compiler_call() {
+    let table = ir::ResourceTable::new();
+    table.enable_abi_commands();
+    let target = clear_target(&table);
+    let buffer = table
+        .define_buffer(ir::BufferDesc::new(4, ir::BufferUsage::COPY_DST).unwrap())
+        .unwrap();
+    let pipeline = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let mut encoder = ir::CommandEncoder::new(&table);
+    encoder.write_buffer(buffer, 0, &[1, 2, 3, 4]).unwrap();
+    let mut render = encoder
+        .begin_render_pass(pass(
+            &table,
+            target,
+            ir::Color::rgba(0.0, 0.0, 0.0, 1.0).unwrap(),
+        ))
+        .unwrap();
+    render.set_programmable_pipeline(pipeline).unwrap();
+    let excessive = agx_submit_wire::native::MAX_DRAW_VERTICES + 2; // next multiple of three
+    render.draw(excessive, 0).unwrap();
+    render.end().unwrap();
+    let commands = encoder.finish().unwrap();
+    let state = draw_state();
+    let mut e = engine(&table, state.clone());
+    assert_eq!(
+        unsafe { e.execute(batch(&commands)) },
+        Err(Failure {
+            code: abi::INVALID,
+            changed: false
+        })
+    );
+    assert!(state.operations.borrow().is_empty());
+    assert_eq!(state.compilations.get(), 0);
+    assert_eq!(state.allocations.get(), 0);
+}
+
+#[test]
+fn identical_pipeline_slots_from_other_tables_cannot_hit_a_cached_program() {
+    let table = ir::ResourceTable::new();
+    let first = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let foreign = ir::ResourceTable::new();
+    let other = foreign
+        .define_programmable_render_pipeline(programmable_desc(&foreign))
+        .unwrap();
+    assert_eq!(first.slot(), other.slot());
+    let mut cache = PipelineCache::new();
+    cache
+        .prepare(&table, first.id(), |_, _, _, _| Ok(42u32))
+        .unwrap();
+    assert_eq!(
+        cache.prepare(&table, other.id(), |_, _, _, _| panic!(
+            "foreign identity reached compiler"
+        )),
+        Err(abi::INVALID)
+    );
+    assert_eq!(cache.get(other.id()), Err(abi::INVALID));
+    assert_eq!(cache.get(first.id()), Ok(&42));
+}
+
+#[test]
+fn appending_a_pipeline_snapshot_preserves_the_existing_compiled_owner() {
+    let table = ir::ResourceTable::new();
+    table.enable_abi_commands();
+    let target = clear_target(&table);
+    let first = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    let mut encoder = ir::CommandEncoder::new(&table);
+    let mut render = encoder
+        .begin_render_pass(pass(
+            &table,
+            target,
+            ir::Color::rgba(0.0, 0.0, 0.0, 1.0).unwrap(),
+        ))
+        .unwrap();
+    render.set_programmable_pipeline(first).unwrap();
+    render.draw(3, 0).unwrap();
+    render.end().unwrap();
+    let commands = encoder.finish().unwrap();
+    let state = draw_state();
+    let mut e = engine(&table, state.clone());
+    unsafe { e.execute(batch(&commands)) }.unwrap();
+    let second = table
+        .define_programmable_render_pipeline(programmable_desc(&table))
+        .unwrap();
+    e.sync(&table.abi_snapshot().unwrap()).unwrap();
+    let mut encoder = ir::CommandEncoder::new(&table);
+    for pipeline in [second, first] {
+        let mut render = encoder
+            .begin_render_pass(pass(
+                &table,
+                target,
+                ir::Color::rgba(0.0, 0.0, 0.0, 1.0).unwrap(),
+            ))
+            .unwrap();
+        render.set_programmable_pipeline(pipeline).unwrap();
+        render.draw(3, 0).unwrap();
+        render.end().unwrap();
+    }
+    let commands = encoder.finish().unwrap();
+    unsafe { e.execute(batch(&commands)) }.unwrap();
+    assert_eq!(state.compilations.get(), 2);
+    let draws = state.draws.borrow();
+    assert_eq!(draws.iter().map(|v| v.0).collect::<Vec<_>>(), vec![1, 2, 1]);
+    assert_eq!(state.programs_dropped.get(), 0);
+    drop(draws);
+    drop(e);
+    assert_eq!(state.programs_dropped.get(), 2);
 }

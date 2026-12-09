@@ -3,6 +3,10 @@
 #[cfg(target_os = "scarlet")]
 mod native;
 #[cfg(any(target_os = "scarlet", test))]
+mod draw;
+#[cfg(any(target_os = "scarlet", test))]
+mod presentation;
+#[cfg(any(target_os = "scarlet", test))]
 mod options;
 #[cfg(any(target_os = "scarlet", test))]
 mod scene;

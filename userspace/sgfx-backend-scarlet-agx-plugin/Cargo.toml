@@ -8,6 +8,11 @@ license = "GPL-2.0-only"
 name = "sgfx_scarlet_agx"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# The programmable path requires the actual source-built Mesa compiler.
+programmable = ["dep:sgfx-shader-agx"]
+
 [dependencies]
 agx-submit-wire = { path = "../../shared/agx-submit-wire" }
 sgfx-backend-abi = { git = "https://github.com/petitstrawberry/sgfx", rev = "22c0ce20ae5d86869da7ac7c612028163c069010" }
@@ -15,6 +20,8 @@ sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf4
 
 [target.'cfg(target_os = "scarlet")'.dependencies]
 sgfx-backend-scarlet-agx = { path = "../sgfx-backend-scarlet-agx" }
+sgfx-shader-agx = { path = "../sgfx-shader-agx", optional = true, features = ["mesa"] }
+framebuffer = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", default-features = false, features = ["std"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("scarlet"))'] }

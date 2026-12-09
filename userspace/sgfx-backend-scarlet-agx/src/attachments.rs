@@ -8,6 +8,10 @@ static NEXT_RESOURCE_KEY: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ResourceKey(u64);
 impl ResourceKey {
+    /// Wrapper generation identity only, never native command authority.
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
     /// One cold-path identifier per owning wrapper. Never reused after its
     /// handle closes; checked exhaustion cannot alias another live attachment.
     pub(crate) fn new() -> Result<Self, Error> {
@@ -146,6 +150,8 @@ mod tests {
         let old = ResourceKey::new().unwrap();
         let replacement = ResourceKey::new().unwrap();
         assert_ne!(old, replacement);
+        assert_ne!(old.get(), 0);
+        assert_ne!(old.get(), replacement.get());
         let mut registry = Registry::default();
         registry.prepare_bind(Kind::Image, old).unwrap();
         registry.commit_bind(Kind::Image, old, 456).unwrap();

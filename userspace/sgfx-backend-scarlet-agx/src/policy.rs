@@ -11,6 +11,9 @@ pub const MAX_IMAGE_TRANSFER_BYTES: u32 = 64 * 1024 * 1024;
 pub const MAX_BUFFER_TRANSFER_BYTES: u32 = 64 * 1024 * 1024;
 pub const BGRA8_FORMAT: u32 = 1;
 pub const LINEAR_MODIFIER: u64 = 0;
+/// Same real backing serves transfer, render target and native display import.
+/// Usage authorizes operations; it does not advertise an execution capability.
+pub const BGRA_IMAGE_USAGE: u32 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PolicyError {
@@ -91,8 +94,8 @@ pub fn dialect_features(bytes: &[u8]) -> Result<u64, PolicyError> {
     Ok(features)
 }
 
-/// Admit this sole implemented queue operation only with the negotiated GPU
-/// feature and the actual native queue bit/transport size. No SGFX cap is set.
+/// Admit clear only with the negotiated feature and exact native queue bound.
+/// A Draw-capable queue also accepts the smaller clear packet. No SGFX cap is set.
 pub fn admit_gpu_clear(
     features: u64,
     support: u32,
@@ -101,9 +104,31 @@ pub fn admit_gpu_clear(
     if features & wire::GPU_CLEAR_JOB == 0 {
         return Ok(false);
     }
-    if support & crate::validation::QUEUE == 0 || command_limit != wire::CLEAR_PACKET_SIZE as u32 {
+    let required = if features & wire::GPU_DRAW_JOB != 0 {
+        wire::DRAW_PACKET_SIZE
+    } else {
+        wire::CLEAR_PACKET_SIZE
+    };
+    if support & crate::validation::QUEUE == 0 || command_limit != required as u32 {
         return Err(PolicyError::InvalidMetadata(
             "AGX clear feature without matching native queue",
+        ));
+    }
+    Ok(true)
+}
+
+/// A larger transport limit alone never enables programmable Draw.
+pub fn admit_gpu_draw(
+    features: u64,
+    support: u32,
+    command_limit: u32,
+) -> Result<bool, PolicyError> {
+    if features & wire::GPU_DRAW_JOB == 0 {
+        return Ok(false);
+    }
+    if support & crate::validation::QUEUE == 0 || command_limit != wire::DRAW_PACKET_SIZE as u32 {
+        return Err(PolicyError::InvalidMetadata(
+            "AGX Draw feature without matching native queue",
         ));
     }
     Ok(true)
@@ -223,9 +248,39 @@ pub fn validate_buffer_write(
     Ok(())
 }
 
+/// Validate an immutable borrowed view against logical bytes, not padding.
+/// Shader entry alignment and instruction/ABI metadata are separate contracts;
+/// this check never makes byte storage an executable pipeline.
+pub fn validate_code_range(logical_size: u64, offset: u64, length: u64) -> Result<(), PolicyError> {
+    if length == 0
+        || offset
+            .checked_add(length)
+            .is_none_or(|end| end > logical_size)
+    {
+        return Err(PolicyError::InvalidSize);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_bgra_usage_keeps_transfer_and_requests_real_render_present_authority() {
+        assert_eq!(BGRA_IMAGE_USAGE, 0x2b);
+    }
+
+    #[test]
+    fn cached_code_ranges_cannot_address_allocation_padding_or_wrap() {
+        assert_eq!(validate_code_range(257, 128, 129), Ok(()));
+        assert_eq!(validate_code_range(257, 0, 257), Ok(()));
+        assert!(validate_code_range(257, 256, 2).is_err());
+        assert!(validate_code_range(257, 257, 1).is_err());
+        assert!(validate_code_range(257, 257, 0).is_err());
+        assert!(validate_code_range(u64::MAX, u64::MAX - 1, 2).is_err());
+        assert!(validate_code_range(0, 0, 1).is_err());
+    }
 
     #[test]
     fn async_acceptance_owns_handle_zero_even_on_admission_failure() {
@@ -290,6 +345,30 @@ mod tests {
     }
 
     #[test]
+    fn draw_requires_real_feature_and_exact_512_queue_without_breaking_clear() {
+        let queue = crate::validation::QUEUE;
+        assert_eq!(
+            admit_gpu_draw(3, queue, wire::DRAW_PACKET_SIZE as u32),
+            Ok(false)
+        );
+        let features = wire::LINEAR_BGRA_TRANSFER | wire::GPU_CLEAR_JOB | wire::GPU_DRAW_JOB;
+        assert!(admit_gpu_draw(features, 0, wire::DRAW_PACKET_SIZE as u32).is_err());
+        for limit in [0, 64, 511, 513] {
+            assert!(admit_gpu_draw(features, queue, limit).is_err());
+            assert!(admit_gpu_clear(features, queue, limit).is_err());
+        }
+        assert_eq!(
+            admit_gpu_draw(features, queue, wire::DRAW_PACKET_SIZE as u32),
+            Ok(true)
+        );
+        assert_eq!(
+            admit_gpu_clear(features, queue, wire::DRAW_PACKET_SIZE as u32),
+            Ok(true)
+        );
+        assert!(admit_gpu_clear(3, queue, wire::DRAW_PACKET_SIZE as u32).is_err());
+    }
+
+    #[test]
     fn dialect_descriptor_is_exact_and_rejects_unknown_version_or_features() {
         assert_eq!(dialect_features(&TRANSFER_DIALECT_INFO).unwrap(), 1);
         for len in 0..TRANSFER_DIALECT_INFO.len() {
@@ -301,10 +380,12 @@ mod tests {
         bad = TRANSFER_DIALECT_INFO;
         bad[8] = 0;
         assert!(dialect_features(&bad).is_err());
-        bad[8] = 5;
+        bad[8] = 9;
         assert!(dialect_features(&bad).is_err());
         bad[8] = 3;
         assert_eq!(dialect_features(&bad).unwrap(), 3);
+        bad[8] = 7;
+        assert_eq!(dialect_features(&bad).unwrap(), 7);
     }
 
     #[test]

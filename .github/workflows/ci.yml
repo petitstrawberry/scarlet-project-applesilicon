@@ -41,8 +41,13 @@ jobs:
             .#scarlet-kernel-apple.vendor \
             .#sgfx-backend-scarlet-agx-plugin.vendor \
             .#sgfx-agx-smoke.vendor
-      - name: Build the kernel
-        run: nix build --no-link -L .#scarlet-kernel-apple
+      # The release kernel the images boot, and the dev-profile kernel
+      # tools/deploy_m1n1_usb.py boots by default.
+      - name: Build the kernels
+        run: |
+          nix build --no-link --keep-going -L \
+            .#scarlet-kernel-apple \
+            .#scarlet-kernel-apple-debug
 
   agx-userspace:
     runs-on: ubuntu-latest
@@ -61,9 +66,11 @@ jobs:
           name: scarlet-dev
           skipPush: true
       # The source-built Mesa AGX compiler, the audited native SGFX driver
-      # that links it, and the smoke test the images install with it.
+      # that links it, and the smoke test the images install with it. The
+      # bundle check confirms every file the sgfx-agx bundle copies exists.
       - name: Build the AGX userspace
         run: |
           nix build --no-link --keep-going -L \
             .#sgfx-backend-scarlet-agx-plugin \
-            .#sgfx-agx-smoke
+            .#sgfx-agx-smoke \
+            .#sgfx-agx-bundle-check

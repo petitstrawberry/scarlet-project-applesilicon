@@ -272,6 +272,15 @@ in
   sgfx-backend-scarlet-agx-plugin = agxPlugin;
   sgfx-agx-smoke = agxSmoke;
 
+  # Checks that every file bundles/sgfx-agx.nix copies exists, without
+  # building the images (which need Scarlet's whole userspace). CI builds it.
+  sgfx-agx-bundle-check = pkgs.runCommand "sgfx-agx-bundle-check" { } ''
+    ${lib.concatMapStrings (layer: ''
+      test -e ${lib.escapeShellArg layer.source} || { echo "missing source for ${layer.to}" >&2; exit 1; }
+    '') scope.bundles.sgfx-agx}
+    touch $out
+  '';
+
   # The Limine UEFI image tools/deploy_m1n1_usb.py pushes to RAM: the kernel
   # and the initramfs.
   scarlet-boot-apple = image {

@@ -14,7 +14,7 @@ It requires a ready `/dev/gpu0`, `/bin/scarlet-ld`, and the installed pair:
 The ABI and loader use SGFX `22c0ce20ae5d86869da7ac7c612028163c069010`;
 core IR uses `040dbb5cf42b75489504e1765183d37f6131f54c`, matching the plugin.
 Native GPU and handle APIs use Scarlet
-`1278d52f91cbe3a3a2ddd3f6c3193f800b496b72`.
+`407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0`.
 
 Build through the official project image recipe, which supplies the Scarlet
 loader's dynamic-import linkage and installs the actual audited executable:

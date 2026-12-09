@@ -272,7 +272,7 @@ metadata or submit Draw. Those require the parent-owned bounded Draw wire and
 kernel implementation. Kernel code admission must independently reject backing
 that permits CPU mappings; userspace wrapper discipline alone is insufficient
 against raw clients. Immutable buffer creation flags were published in Scarlet
-`1278d52f91cbe3a3a2ddd3f6c3193f800b496b72` (`GpuBufferCreateInfo.flags`,
+`407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0` (`GpuBufferCreateInfo.flags`,
 `with_flags`, `cpu_visible()`) to enable that backend check without changing mmap
 policy for other buffers. The per-job kernel mapping is expected to be GPU
 read-only, with pointers constructed from validated offsets rather than a

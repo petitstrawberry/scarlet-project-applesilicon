@@ -11,7 +11,7 @@ agx-submit-wire = { path = "../../../shared/agx-submit-wire" }
 agx-shader-pack = { path = "../../../shared/agx-shader-pack" }
 
 [target.'cfg(target_os = "none")'.dependencies]
-scarlet = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", default-features = false }
+scarlet = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0", default-features = false }
 scarlet-driver-apple-asc = { path = "../../soc/apple-asc" }
 scarlet-driver-apple-rtkit = { path = "../../soc/apple-rtkit" }
 scarlet-driver-apple-pmgr = { path = "../../soc/apple-pmgr" }

@@ -8,6 +8,6 @@ path = "src/lib.rs"
 
 [dependencies]
 fdt = "0.1.5"
-scarlet = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", package = "scarlet", default-features = false }
+scarlet = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0", package = "scarlet", default-features = false }
 scarlet-driver-apple-asc = { path = "../apple-asc" }
 scarlet-driver-apple-rtkit = { path = "../apple-rtkit" }

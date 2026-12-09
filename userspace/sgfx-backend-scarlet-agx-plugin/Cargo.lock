@@ -71,7 +71,7 @@ checksum = "1d674e81391d1e1ab681a28d99df07927c6d4aa5b027d7da16ba32d1d21ecd99"
 [[package]]
 name = "framebuffer"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 dependencies = [
  "scarlet-os",
 ]
@@ -79,7 +79,7 @@ dependencies = [
 [[package]]
 name = "gpu-raw"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 dependencies = [
  "scarlet-abi",
  "scarlet-os",
@@ -185,12 +185,12 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "scarlet-abi"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 
 [[package]]
 name = "scarlet-os"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 dependencies = [
  "scarlet-abi",
  "scarlet-sys",
@@ -199,7 +199,7 @@ dependencies = [
 [[package]]
 name = "scarlet-sys"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 dependencies = [
  "scarlet-abi",
 ]

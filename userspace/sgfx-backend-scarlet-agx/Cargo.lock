@@ -16,7 +16,7 @@ dependencies = [
 [[package]]
 name = "gpu-raw"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 dependencies = [
  "scarlet-abi",
  "scarlet-os",
@@ -25,12 +25,12 @@ dependencies = [
 [[package]]
 name = "scarlet-abi"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 
 [[package]]
 name = "scarlet-os"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 dependencies = [
  "scarlet-abi",
  "scarlet-sys",
@@ -39,7 +39,7 @@ dependencies = [
 [[package]]
 name = "scarlet-sys"
 version = "1.0.0"
-source = "git+https://github.com/petitstrawberry/Scarlet?rev=1278d52f91cbe3a3a2ddd3f6c3193f800b496b72#1278d52f91cbe3a3a2ddd3f6c3193f800b496b72"
+source = "git+https://github.com/petitstrawberry/Scarlet?rev=407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0#407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0"
 dependencies = [
  "scarlet-abi",
 ]

@@ -12,9 +12,9 @@ sgfx-core = { git = "https://github.com/petitstrawberry/sgfx", rev = "040dbb5cf4
 [target.'cfg(target_os = "scarlet")'.dependencies]
 agx-submit-wire = { path = "../../shared/agx-submit-wire" }
 sgfx-backend-loader = { git = "https://github.com/petitstrawberry/sgfx", rev = "22c0ce20ae5d86869da7ac7c612028163c069010" }
-gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", default-features = false, features = ["std"] }
-scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", default-features = false, features = ["std"] }
-framebuffer = { git = "https://github.com/petitstrawberry/Scarlet", rev = "1278d52f91cbe3a3a2ddd3f6c3193f800b496b72", default-features = false, features = ["std"] }
+gpu-raw = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0", default-features = false, features = ["std"] }
+scarlet-os = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0", default-features = false, features = ["std"] }
+framebuffer = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0", default-features = false, features = ["std"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("scarlet"))'] }

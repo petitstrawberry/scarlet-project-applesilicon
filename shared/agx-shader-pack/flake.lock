@@ -1,0 +1,46 @@
+{
+  "nodes": {
+    "mesa": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1792204983,
+        "narHash": "sha256-Q1uWCHQ43k8BT9IqJ2rSLa5+AUKSDU8bUaEIAE7nLwk=",
+        "ref": "refs/heads/main",
+        "rev": "335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb",
+        "shallow": true,
+        "type": "git",
+        "url": "https://gitlab.freedesktop.org/mesa/mesa.git"
+      },
+      "original": {
+        "rev": "335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb",
+        "shallow": true,
+        "type": "git",
+        "url": "https://gitlab.freedesktop.org/mesa/mesa.git"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1784453100,
+        "narHash": "sha256-zpGZb8FYui+i8KLtC0nlcmb0voR2zB80Qn8pe7lzIbk=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "b471514bed69eff5255c8e63c1f80e5fe56c616f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "b471514bed69eff5255c8e63c1f80e5fe56c616f",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "mesa": "mesa",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

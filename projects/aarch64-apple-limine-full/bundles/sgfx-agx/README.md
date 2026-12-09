@@ -1,36 +1,44 @@
 # Project-local AGX runtime bundle
 
-`../sgfx-agx.toml` is included in both initramfs and rootfs. It installs:
+`../sgfx-agx.nix` is included in both initramfs and rootfs (`../../images.nix`).
+It installs:
 
 - `/lib/sgfx/libsgfx_scarlet_agx.so`
 - `/lib/sgfx/scarlet-agx.sgfx-driver`
+- `/bin/sgfx-agx-smoke`
 
-This is Scarlet's default SGFX driver directory. The manifest's library filename
-is resolved alongside the manifest by the normal SGFX backend loader.
+`/lib/sgfx` is Scarlet's default SGFX driver directory. The manifest's library
+filename is resolved alongside the manifest by the normal SGFX backend loader.
 
-Every image build runs `install.sh`, which calls `build.py` and invokes
-`cargo rustc --locked --release --target aarch64-unknown-scarlet` on the current
-project-local plugin sources. There is no prebuilt input or script `output`
-cache that can bypass Cargo's source/dependency checks. Cargo's build cache is
-kept in the project's `.scarlet/sgfx-agx/build`; `Cargo.lock` pins the dependency
-graph. The script uses the caller's toolchain/Cargo home and removes inherited
-kernel build-std and application linkage flags for the native DSO build.
+The files come from the flake's packages (`nix/packages.nix`):
 
-The resulting ELF is audited with `llvm-readobj` from the development shell
-before installation: Scarlet OS ABI, AArch64, shared object, zero entry point,
-AGX SONAME, supported relocations, both symbol hashes, and exactly the SGFX v2
-entry export. Dependencies, TLS, writable executable segments, text relocations,
-RELR and symbol versioning are rejected. The audit and artifact/lock hashes are
-saved as `.scarlet/sgfx-agx/driver-elf.json`.
+- `scarlet-agx-compiler` builds the pinned Mesa AGX compiler from source, as
+  `build.py` does: the host build generates libagx with LLVM/CLC, then the
+  Scarlet cross build compiles the compiler archive against it
+  (`userspace/sgfx-shader-agx/native/default.nix`).
+- `sgfx-backend-scarlet-agx-plugin` is `build.py`'s
+  `cargo rustc --locked --release --target aarch64-unknown-scarlet
+  --features programmable --lib` over the locked plugin sources, with the same
+  link arguments, `-Zdefault-visibility=hidden`, no LTO and one codegen unit.
+- `sgfx-agx-smoke` is the smoke test, linked as the project's userspace Cargo
+  configuration linked it: `/bin/scarlet-ld` as interpreter, with `dlopen`,
+  `dlsym` and `dlerror` left for it.
 
-Build through the regular pipeline from the repository root:
+The plugin's build runs `build.py`'s `audit` on the resulting ELF with
+`llvm-readobj`: Scarlet OS ABI, AArch64, shared object, zero entry point, AGX
+SONAME, supported relocations, both symbol hashes, and exactly the SGFX v2
+entry export. Dependencies, TLS, writable executable segments, text
+relocations, RELR and symbol versioning are rejected; the only import allowed
+is the runtime's weak `environ`. A driver that fails the audit fails the build.
+
+Build an image from the repository root:
 
 ```sh
-nix develop --accept-flake-config --command \
-  cargo scarlet image --project projects/aarch64-apple-limine-full
+nix build --accept-flake-config .#scarlet-boot-apple
 ```
 
-For an offline loader check:
+`build.py` still builds and audits the driver in the development shell, into
+the project's `.scarlet/sgfx-agx`. For an offline loader check:
 
 ```sh
 nix develop --accept-flake-config --command python3 \

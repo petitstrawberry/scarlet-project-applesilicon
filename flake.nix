@@ -9,14 +9,16 @@
   };
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    # Track the revisions Scarlet itself is pinned to, so the toolchain, the
-    # SDK and the SDK's native runtime stay mutually consistent.
-    scarlet-rust-toolchain.url = "github:petitstrawberry/scarlet-rust-nix/3c23906c35053e28d56f3aa9b1d29142535ffab7";
-    scarlet-sdk = {
-      url = "github:petitstrawberry/scarlet-sdk/a071222231e8bbd96c1d54f38d99d1b27ec90805";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.scarlet-rust-toolchain.follows = "scarlet-rust-toolchain";
+    # The Scarlet revision the kernel and userspace come from; it must match
+    # the revision projects/aarch64-apple-limine-full pins. The SDK, toolchain
+    # and package set are Scarlet's own, so its cached builds are reused.
+    scarlet.url = "github:petitstrawberry/Scarlet/407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0";
+    nixpkgs.follows = "scarlet/nixpkgs";
+    scarlet-rust-toolchain.follows = "scarlet/scarlet-rust-toolchain";
+    scarlet-sdk.follows = "scarlet/scarlet-sdk";
+    mesa-src = {
+      url = "git+https://gitlab.freedesktop.org/mesa/mesa.git?rev=335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb&shallow=1";
+      flake = false;
     };
     macvdmtool-src = {
       url = "github:AsahiLinux/macvdmtool/b22ae51eb43a0e1daa21d41616ac899f28e7bf8a";
@@ -26,11 +28,13 @@
 
   outputs =
     {
-      self,
       nixpkgs,
+      scarlet,
       scarlet-rust-toolchain,
       scarlet-sdk,
       macvdmtool-src,
+      mesa-src,
+      ...
     }:
     let
       supportedSystems = [
@@ -42,6 +46,15 @@
 
     in
     {
+      packages = forAllSystems (
+        system:
+        import ./nix/packages.nix {
+          pkgs = import nixpkgs { inherit system; };
+          inherit scarlet scarlet-sdk mesa-src;
+          rustNix = scarlet-rust-toolchain;
+        }
+      );
+
       devShells = forAllSystems (
         system:
         let
@@ -50,42 +63,14 @@
           pythonEnv = pkgs.python3.withPackages (ps: [
             ps.construct
             ps.pyserial
+            ps.mako
+            ps.pyyaml
+            ps.packaging
+            ps.setuptools
           ]);
 
-          cargo-scarlet = pkgs.rustPlatform.buildRustPackage {
-            pname = "cargo-scarlet";
-            version = "0.1.0";
-            src = scarlet-sdk;
-            buildAndTestSubdir = "cargo-scarlet";
-            cargoLock.lockFile = "${scarlet-sdk}/Cargo.lock";
-            nativeBuildInputs = [ pkgs.curl pkgs.makeWrapper ];
-            # The crate's tests create throwaway git repositories and stage
-            # filesystem images, so the check phase needs these on PATH.
-            nativeCheckInputs = [
-              pkgs.git
-              pkgs.curl
-              pkgs.coreutils
-              pkgs.e2fsprogs
-              pkgs.mtools
-            ];
-            # The image/check commands refresh git dependencies with Cargo.
-            # Keep this boolean valid even when an impure shell inherited it
-            # as an empty environment variable.
-            postInstall = ''
-              wrapProgram "$out/bin/cargo-scarlet" \
-                --set CARGO_NET_GIT_FETCH_WITH_CLI true \
-                --set SCARLET_CACHED_RUST_TOOLCHAIN ${rustToolchain} \
-                --set SCARLET_RUST_TOOLCHAIN ${rustToolchain}
-            '';
-          };
-
-          cargo-scarlet-plugin-limine = pkgs.rustPlatform.buildRustPackage {
-            pname = "cargo-scarlet-plugin-limine";
-            version = "0.1.0";
-            src = scarlet-sdk;
-            buildAndTestSubdir = "cargo-scarlet-plugin-limine";
-            cargoLock.lockFile = "${scarlet-sdk}/Cargo.lock";
-          };
+          cargo-scarlet = scarlet-sdk.packages.${system}.cargo-scarlet;
+          cargo-scarlet-plugin-limine = scarlet-sdk.packages.${system}.cargo-scarlet-plugin-limine;
 
           macvdmtool = pkgs.stdenv.mkDerivation {
             pname = "macvdmtool";
@@ -129,6 +114,12 @@
               pkgs.git
               pkgs.curl
               pkgs.gnumake
+              pkgs.meson
+              pkgs.ninja
+              pkgs.pkg-config
+              pkgs.bison
+              pkgs.flex
+              pkgs.cmake
               pkgs.perl
               pkgs.dtc
               pkgs.e2fsprogs
@@ -141,6 +132,12 @@
               pkgs.llvmPackages.llvm
               pkgs.clang
               pkgs.lld
+              pkgs.llvmPackages.libclang
+              pkgs.llvmPackages.libclang.lib
+              pkgs.llvmPackages.libclang.dev
+              pkgs.llvmPackages.libclc
+              pkgs.spirv-llvm-translator
+              pkgs.spirv-tools
               pkgs.pkgsCross.aarch64-multiplatform.buildPackages.gcc
               pythonEnv
             ]
@@ -149,6 +146,16 @@
             shellHook = ''
               export PATH="${rustToolchain}/bin:$PATH"
               export SCARLET_RUST_ACTIVE_BIN="${rustToolchain}/bin"
+              export SCARLET_RUST_TOOLCHAIN="${rustToolchain}"
+              export SCARLET_NATIVE_RUNTIME="${scarlet-sdk.packages.${system}.scarlet-native-runtime}"
+              export SCARLET_AGX_MESA_SOURCE="${mesa-src}"
+              export SCARLET_LLVM_LIBC_SOURCE_DIR="${scarlet-sdk.inputs.llvm-src}/libc"
+              export SCARLET_NATIVE_CC="${pkgs.llvmPackages.clang-unwrapped}/bin/clang"
+              export SCARLET_NATIVE_CXX="${pkgs.llvmPackages.clang-unwrapped}/bin/clang++"
+              export SCARLET_NATIVE_AR="${pkgs.llvmPackages.llvm}/bin/llvm-ar"
+              export SCARLET_AGX_BUILD_PYTHON="${pythonEnv}/bin/python3"
+              export LLVM_CONFIG="${pkgs.llvmPackages.llvm.dev}/bin/llvm-config"
+              export AGX_CLANG_LIBDIR="${pkgs.llvmPackages.libclang.lib}/lib"
               # Adding cross GCC to the shell must not select it for host
               # configure checks (for example Vulkan-Headers' CMake project).
               export CC="${pkgs.clang}/bin/clang"

@@ -1,7 +1,107 @@
 //! Borrow the named M1 boot reservations from FDT, without copying firmware.
 use crate::reservation::{BootRegions, Region};
 use agx_firmware::{FirmwareCompat, initdata::CalibrationBlobs};
-use scarlet::device::{DeviceInfo, fdt::FdtManager, platform::PlatformDeviceInfo};
+use scarlet::device::{
+    DeviceInfo,
+    fdt::FdtManager,
+    platform::{PlatformDeviceInfo, resource::PlatformDeviceResourceType},
+};
+
+/// Read the actual enabled M1 core positions during serialized cold init.
+/// The caller must first enable and retain the GPU power domain.
+///
+/// Asahi Linux 94fb23346d522edf53722357c426a3e58030beea:
+/// drivers/gpu/drm/asahi/regs.rs:28,42-43,162-164,249-254,275-319
+/// maps DT `sgx` (16 MiB), reads masks at +0xd01500/+0xd01514 and
+/// rejects leftover bits after extracting each cluster's actual core mask.
+/// hw/t8103.rs:17-20 specifies one cluster with at most eight cores.
+/// m1n1 e132477af421247dbdad654e527ff230c0abfb71 src/kboot_gpu.c:64-88
+/// independently reads ADT sgx reg0 +0xd01500 for T8103 after power enable.
+/// Its SGXInfoRegs +0x1500 is relative to a different register window.
+pub fn read_core_mask(device: &PlatformDeviceInfo) -> Result<u32, &'static str> {
+    const MASK_0: u64 = 0xd01500;
+    const MASK_1: u64 = 0xd01514;
+    const SGX_SIZE: usize = 0x1000000;
+
+    if !device.compatible().contains(&"apple,agx-t8103") {
+        return Err("apple-agx: core mask requires M1 t8103");
+    }
+    let names = device
+        .property("reg-names")
+        .ok_or("apple-agx: reg-names missing")?
+        .value();
+    if names.last() != Some(&0) {
+        return Err("apple-agx: malformed reg-names");
+    }
+    let mut index = None;
+    let mut count = 0;
+    for (position, name) in names[..names.len() - 1]
+        .split(|byte| *byte == 0)
+        .enumerate()
+    {
+        if name.is_empty()
+            || core::str::from_utf8(name).is_err()
+            || names[..count]
+                .split(|byte| *byte == 0)
+                .any(|previous| previous == name)
+        {
+            return Err("apple-agx: invalid or duplicate reg-name");
+        }
+        if name == b"sgx" {
+            index = Some(position);
+        }
+        count += name.len() + 1;
+    }
+    let mut memory = device
+        .get_resources()
+        .iter()
+        .filter(|resource| resource.res_type == PlatformDeviceResourceType::MEM);
+    if memory.clone().count() != names[..names.len() - 1].split(|byte| *byte == 0).count() {
+        return Err("apple-agx: reg-names/MEM resource count mismatch");
+    }
+    let sgx = memory
+        .nth(index.ok_or("apple-agx: sgx register resource missing")?)
+        .ok_or("apple-agx: sgx MEM resource missing")?;
+    if sgx.start == 0 || sgx.start & 3 != 0 || sgx.size()? != SGX_SIZE || sgx.end >= 1 << 40 {
+        return Err("apple-agx: invalid M1 sgx register range");
+    }
+    let address = sgx
+        .start
+        .checked_add(MASK_0)
+        .ok_or("apple-agx: core mask address overflow")?;
+    let page_size = scarlet::environment::PAGE_SIZE;
+    let page = address & !(page_size as u64 - 1);
+    let page_end = page
+        .checked_add(page_size as u64 - 1)
+        .ok_or("apple-agx: core mask page overflow")?;
+    let second = sgx
+        .start
+        .checked_add(MASK_1)
+        .and_then(|address| address.checked_add(3))
+        .ok_or("apple-agx: second core mask address overflow")?;
+    if page < sgx.start || page_end > sgx.end || second > page_end {
+        return Err("apple-agx: core mask page outside sgx resource");
+    }
+    let mapping =
+        scarlet::vm::ioremap(page, page_size).map_err(|_| "apple-agx: core mask ioremap failed")?;
+    // SAFETY: both aligned u32 registers are inside the validated powered SGX
+    // resource and this Device mapping. No image/backing memory is accessed.
+    let (mask, upper) = unsafe {
+        (
+            core::ptr::read_volatile((mapping + (address - page) as usize) as *const u32),
+            core::ptr::read_volatile(
+                (mapping + (address - page + MASK_1 - MASK_0) as usize) as *const u32,
+            ),
+        )
+    };
+    scarlet::vm::iounmap(mapping);
+    // Preserve fused-off core positions; a popcount-derived contiguous mask
+    // would enable nonexistent cores on some seven-core M1 configurations.
+    if mask == 0 || mask & !0xff != 0 || upper != 0 {
+        return Err("apple-agx: invalid M1 hardware core mask");
+    }
+    Ok(mask)
+}
 
 pub struct FirmwareResources {
     pub compat: FirmwareCompat,

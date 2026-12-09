@@ -229,6 +229,7 @@ pub unsafe fn prepare_terminating_probe<'a>(
     )?;
     queue::initialize_state(m.state.bytes, RING_ENTRIES as u32)?;
     queue::initialize_context(m.context.bytes)?;
+    queue::initialize_notifier_list(m.notifier_list.bytes, m.notifier_list.gpu)?;
     queue::initialize_notifier(m.notifier.bytes, f, m.threshold.gpu, c.generation)?;
     m.threshold.bytes[..8].copy_from_slice(&1u64.to_le_bytes());
     // All large scratch/preemption buffers and unused ring entries remain the

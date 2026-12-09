@@ -97,7 +97,7 @@ impl<'a> Region<'a> {
         self.check(offset, 4)?;
         // SAFETY: bounds checked; constructor establishes resident atomic ABI.
         let pointer = unsafe { self.pointer.as_ptr().add(offset) };
-        if (pointer as usize) % core::mem::align_of::<AtomicU32>() != 0 {
+        if !(pointer as usize).is_multiple_of(core::mem::align_of::<AtomicU32>()) {
             return Err(Error::UnalignedState);
         }
         Ok(unsafe { &*pointer.cast::<AtomicU32>() })

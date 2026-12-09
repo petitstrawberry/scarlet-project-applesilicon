@@ -1,0 +1,6 @@
+   0: 7e0184098000           mov      r0, u2
+   6: 7e0586098000           mov      r1, u3
+   c: 7e0988098000           mov      r2, u4
+  12: 7e0d8a098000           mov      r3, u5
+  18: 09010004f0fc0003       st_tile  r0_r1_r2_r3, 0, 255, 0, u8norm, xyzw
+  20: 8800                   stop

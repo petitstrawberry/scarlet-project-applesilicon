@@ -1,0 +1,28 @@
+The NIR creation/lowering and USC construction in generator.c are adapted from
+Mesa at Git revision 335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb:
+
+  src/asahi/lib/agx_bg_eot.c
+    Copyright 2022 Alyssa Rosenzweig; SPDX-License-Identifier: MIT
+  src/gallium/drivers/asahi/agx_state.c
+    Copyright 2021 Alyssa Rosenzweig
+    Copyright 2019-2020 Collabora, Ltd.
+    Copyright 2014-2017 Broadcom
+    Copyright 2010 Red Hat Inc.
+    SPDX-License-Identifier: MIT
+
+The generator is compiled against Mesa's actual NIR, AGX backend, layout and
+XML-generated packet packer. The Mesa source retains its original notices.
+No firmware capture, hardware binary dump, replacement ISA encoder or CPU
+rasterizer is included. Generated shader binaries are outputs of that compiler.
+
+The source is https://gitlab.freedesktop.org/mesa/mesa.git .
+The MIT permission notice is reproduced in LICENSE-MESA.
+
+The resident packet encoder follows src/asahi/genxml/cmdbuf.xml:
+  Copyright 2021-2025 Alyssa Rosenzweig
+  Copyright 2023-2025 Valve Corporation
+  SPDX-License-Identifier: MIT
+
+ISP merge constants follow m1n1 e132477af421247dbdad654e527ff230c0abfb71,
+proxyclient/m1n1/agx/render.py:485,506-507. Only the numeric constant and its
+division semantics are used; the integer rounding implementation is original.

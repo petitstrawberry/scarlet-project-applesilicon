@@ -2,7 +2,11 @@
 
 No allocator or dependencies. Encoders write directly into caller-owned resident
 storage. They do not compile shaders or advertise execution capabilities.
-Hardware job completion and GPU clear have **not** been verified yet.
+Real shader-free CDM completion was verified on M1 firmware 13.5 on
+2026-10-17 (CPU stamp `0x100`). A real source-built Mesa clear subsequently
+passed all 73×67 BGRA8 pixels and padding after both graphics stamps completed;
+see the Apple driver's `HARDWARE.md`. The connected native SGFX clear queue
+subsequently passed eight jobs across four sizes, including arena growth.
 
 The `native` module contains the separately agreed Scarlet dialect identity:
 `scarlet-agx-g13g`, index 0, token `0x4147580000000001`, descriptor
@@ -11,9 +15,9 @@ requires an actually connected GPU-clear job. None are firmware opcodes.
 
 ## Parent integration: one terminating compute work item
 
-Add `agx-submit-wire = { path = "../../../shared/agx-submit-wire" }` to the driver
-manifest and register `workqueue` and `job_compute` modules. These parent-owned
-files were intentionally not modified by this task.
+The Apple driver links this crate and registers the `workqueue` and
+`job_compute` modules. `Bootstrap::probe_execution` submits the resident probe
+after firmware initialization and requires actual CPU-stamp completion.
 
 `drivers/gpu/apple-agx/src/job_compute.rs` provides:
 
@@ -137,4 +141,4 @@ cargo check --manifest-path shared/agx-submit-wire/Cargo.toml \
 Host tests include actual driver workqueue/job_compute modules, model coherent
 firmware writes, exercise stamp wrap, fault retention, full-ring rejection,
 one-shot rejection, compute/render bindings and independent m1n1 fixtures.
-They do not replace hardware completion/clear tests. No hardware boot attempted.
+They supplement the real CDM and boot-owned GPU color/readback tests.

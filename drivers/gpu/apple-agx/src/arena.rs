@@ -14,17 +14,22 @@ pub(crate) fn placement(
     (end <= capacity).then_some((start, end))
 }
 
-/// Payload in 16 KiB pages. Reserve room for PMM's at-most-three 4 KiB
+/// Payload in 16 KiB pages. Reserve room for PMM's actual 4 KiB
 /// alignment-prefix pages inside a power-of-two buddy allocation. Firmware
 /// records use these slabs; images use generic segmented backing instead.
 pub(crate) fn slab_pages(length: usize, alignment: usize) -> Option<usize> {
-    if length == 0 || !alignment.is_power_of_two() || alignment > 16384 {
+    if length == 0 || !alignment.is_power_of_two() {
         return None;
     }
     let pages = length.checked_add(16383)? / 16384;
-    let budget = pages.max(15).checked_add(1)?.checked_next_power_of_two()?;
-    let capacity = budget.checked_sub(1)?;
-    (capacity <= 1023).then_some(capacity)
+    let prefix_cpu_pages = alignment.max(16384) / 4096 - 1;
+    let prefix_gpu_pages = prefix_cpu_pages.div_ceil(4);
+    let budget = pages
+        .checked_add(prefix_gpu_pages)?
+        .max(16)
+        .checked_next_power_of_two()?;
+    let capacity = budget.checked_sub(prefix_gpu_pages)?;
+    (budget <= 1024).then_some(capacity)
 }
 
 #[cfg(test)]
@@ -62,6 +67,16 @@ mod tests {
             assert!(pages * 4 + 3 <= (pages + 1) * 4);
         }
         assert_eq!(slab_pages(usize::MAX, 64), None);
-        assert_eq!(slab_pages(1, 32768), None);
+        for alignment in [16384, 32768, 65536, 2 * 1024 * 1024] {
+            for size in [1, 128 * 1024, 1024 * 1024] {
+                let pages = slab_pages(size, alignment).unwrap();
+                let prefix = alignment / 4096 - 1;
+                let buddy_pages = (pages * 4 + prefix).next_power_of_two();
+                assert!(pages * 16384 >= size);
+                assert!(pages * 4 + prefix <= buddy_pages);
+                assert!((buddy_pages - pages * 4) < prefix + 4);
+            }
+        }
+        assert_eq!(slab_pages(1, usize::MAX / 2 + 1), None);
     }
 }

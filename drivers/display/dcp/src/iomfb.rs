@@ -4,7 +4,6 @@
 mod command_channel;
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -167,6 +166,9 @@ pub struct Iomfb {
     main_display: bool,
     firmware_12_3: bool,
     surfaces_cleared: bool,
+    // Negotiated, bounded A408 scratch allocated once during cold init.
+    // Moved out temporarily while call() services reentrant callbacks.
+    swap_request: Vec<u8>,
 }
 
 impl Iomfb {
@@ -187,6 +189,16 @@ impl Iomfb {
         piodma_domain: Arc<DartDomain>,
         firmware_12_3: bool,
     ) -> Result<Self, &'static str> {
+        let submit_size = if firmware_12_3 {
+            SWAP_SUBMIT_SIZE_V12_3
+        } else {
+            SWAP_SUBMIT_SIZE_V13_5
+        };
+        let mut swap_request = Vec::new();
+        swap_request
+            .try_reserve_exact(submit_size)
+            .map_err(|_| "apple-dcp: IOMFB swap request allocation failed")?;
+        swap_request.resize(submit_size, 0);
         let pages = SHMEM_SIZE.div_ceil(scarlet::environment::PAGE_SIZE);
         let shmem = ContiguousPages::new_aligned(pages, rtkit.dma_alignment())
             .ok_or("apple-dcp: IOMFB shmem allocation failed")?;
@@ -220,6 +232,7 @@ impl Iomfb {
             main_display: true,
             firmware_12_3,
             surfaces_cleared: false,
+            swap_request,
         };
         transport.wait_initialized()?;
         Ok(transport)
@@ -542,7 +555,8 @@ impl Iomfb {
                 b"D124" => {
                     let input = self.shared_slice(input_offset, header.input_len as usize)?;
                     if input.len() >= 72 && header.output_len >= 33 {
-                        let value = input[68..72].to_vec();
+                        let mut value = [0u8; 4];
+                        value.copy_from_slice(&input[68..72]);
                         let output = self.shared_slice_mut(
                             input_offset + header.input_len as usize,
                             header.output_len as usize,
@@ -566,7 +580,8 @@ impl Iomfb {
                         if input.len() < 16 {
                             return Err("apple-dcp: short D129 request");
                         }
-                        let values = input[..16].to_vec();
+                        let mut values = [0u8; 16];
+                        values.copy_from_slice(&input[..16]);
                         let output = self.shared_slice_mut(
                             input_offset + header.input_len as usize,
                             header.output_len as usize,
@@ -1249,7 +1264,13 @@ impl Iomfb {
                     SWAP_SURFACE_IOVA_OFFSET_V13_5,
                 )
             };
-        let mut request = vec![0u8; submit_size];
+        // Exclusive &mut self and the outer DCP serialization protect this
+        // scratch. Refuse reentrant swaps rather than allocating a fallback.
+        if self.swap_request.len() != submit_size {
+            return Err("apple-dcp: IOMFB swap request already in use");
+        }
+        let mut request = mem::take(&mut self.swap_request);
+        request.fill(0);
         write_u32(&mut request, 80, swap_id);
         write_u32(&mut request, 132, 0);
         write_u32(&mut request, 136, 0);
@@ -1310,7 +1331,11 @@ impl Iomfb {
 
         let mut output = [0u8; 12];
         let output_len = if self.firmware_12_3 { 8 } else { 12 };
-        self.call(*b"A408", &request, &mut output[..output_len])?;
+        let call_result = self.call(*b"A408", &request, &mut output[..output_len]);
+        // Restore even on failure; call() independently poisons an unacknowledged
+        // command channel so restored scratch cannot reuse live shared packets.
+        self.swap_request = request;
+        call_result?;
         let result_offset = if self.firmware_12_3 { 1 } else { 5 };
         let result = u32::from_le_bytes(
             output[result_offset..result_offset + 4]

@@ -763,6 +763,30 @@ impl AppleRtkit {
                     if let Ok(message) = core::str::from_utf8(&payload[..end]) {
                         println!("[apple-rtkit] crash: {}", message);
                     }
+                } else if section == 0x4372_6738 && section_size >= 0x360 {
+                    // m1n1 fw/asc/crash.py::CrashCrg8. A data abort need not
+                    // include a Cstr assertion; preserve its actual registers.
+                    let read_register = |field: usize| {
+                        let start = offset + 16 + field;
+                        u64::from_le_bytes(bytes[start..start + 8].try_into().unwrap())
+                    };
+                    println!(
+                        "[apple-rtkit] exception: PC={:#x} SP={:#x} PSR={:#x} FAR={:#x} ESR={:#x}",
+                        read_register(0x108),
+                        read_register(0x100),
+                        read_register(0x110),
+                        read_register(0x330),
+                        read_register(0x340)
+                    );
+                    for register in (0..31).step_by(4) {
+                        for index in register..core::cmp::min(register + 4, 31) {
+                            println!(
+                                "[apple-rtkit] x{}={:#x}",
+                                index,
+                                read_register(8 + index * 8)
+                            );
+                        }
+                    }
                 } else if section == 0x4376_6572 && section_size >= 32 {
                     let payload = &bytes[offset + 32..offset + section_size];
                     let end = payload

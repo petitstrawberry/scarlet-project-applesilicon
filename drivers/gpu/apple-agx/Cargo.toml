@@ -7,9 +7,11 @@ license = "GPL-2.0-only"
 [dependencies]
 agx-uat = { path = "../../../shared/agx-uat" }
 agx-firmware = { path = "../../../shared/agx-firmware" }
+agx-submit-wire = { path = "../../../shared/agx-submit-wire" }
+agx-shader-pack = { path = "../../../shared/agx-shader-pack" }
 
 [target.'cfg(target_os = "none")'.dependencies]
-scarlet = { git = "https://github.com/petitstrawberry/Scarlet", rev = "78761c24e5f1b4f15d802bd136c79ab29f302148", default-features = false }
+scarlet = { git = "https://github.com/petitstrawberry/Scarlet", rev = "407a0f46f9ed46ee09bf6fdb5bebea35ac3f40c0", default-features = false }
 scarlet-driver-apple-asc = { path = "../../soc/apple-asc" }
 scarlet-driver-apple-rtkit = { path = "../../soc/apple-rtkit" }
 scarlet-driver-apple-pmgr = { path = "../../soc/apple-pmgr" }

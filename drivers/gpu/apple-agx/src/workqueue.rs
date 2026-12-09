@@ -15,6 +15,28 @@ pub struct RetiredBatch {
     pub value: Stamp,
 }
 
+/// Unique host producer state without resident Rust borrows. Not Clone/Copy:
+/// there may never be two producers resumed from the same cursor history.
+/// The actual queue/ring/stamp mappings remain owned and resident externally.
+pub struct QueueProgress {
+    state_address: usize,
+    ring_address: usize,
+    stamp_address: usize,
+    ring_size: usize,
+    queue: u64,
+    pipe: Pipe,
+    event_slot: u32,
+    write: u32,
+    free: u32,
+    last: Stamp,
+    new: bool,
+}
+impl QueueProgress {
+    pub fn next_stamp(&self) -> Stamp {
+        self.last.next()
+    }
+}
+
 pub struct WorkQueue<'a> {
     state: &'a RingState,
     ring: &'a mut [Le64],
@@ -84,6 +106,87 @@ impl<'a> WorkQueue<'a> {
     }
     pub fn is_faulted(&self) -> bool {
         self.faulted
+    }
+    /// Stronger than resource stamp retirement: the single producer's entire
+    /// ring must also have been consumed and completed. Asahi describes
+    /// gpu_doneptr as GPU completion, not a general firmware-idle fence. This
+    /// check does not authenticate delivery of the queue's RX notification;
+    /// the unsafe rearm caller establishes that event/public-stamp boundary.
+    pub fn can_checkpoint(&self) -> bool {
+        !self.faulted
+            && self.pending.is_none()
+            && self.state.cpu_wptr.load(Ordering::Acquire) == self.write
+            && self.state.gpu_doneptr.load(Ordering::Acquire) == self.write
+            && self.state.gpu_rptr.load(Ordering::Acquire) == self.write
+            && self.stamp.load(Ordering::Acquire) == self.last.value()
+    }
+
+    /// End the resident borrow only after real retirement. On rejection return
+    /// the original queue, preserving its pending/fault state without a Box.
+    #[allow(clippy::result_large_err)]
+    pub fn into_progress(self) -> Result<QueueProgress, Self> {
+        if !self.can_checkpoint() {
+            return Err(self);
+        }
+        Ok(QueueProgress {
+            state_address: self.state as *const RingState as usize,
+            ring_address: self.ring.as_ptr() as usize,
+            stamp_address: self.stamp as *const AtomicU32 as usize,
+            ring_size: self.ring.len(),
+            queue: self.queue,
+            pipe: self.pipe,
+            event_slot: self.event_slot,
+            write: self.write,
+            free: self.free,
+            last: self.last,
+            new: self.new,
+        })
+    }
+
+    /// Reborrow the identical resident queue, preserving all firmware state.
+    /// No QueueInfo, cursor, stamp or ring entry is initialized or reset.
+    ///
+    /// # Safety
+    /// The original queue/mappings and event lease remain resident. For a
+    /// previously submitted batch, the caller has observed a fresh actual FW
+    /// RX event-slot notification and its matching Acquire public CPU stamp,
+    /// as in pinned Asahi EventManager::signal -> WorkQueue::signal. Cursor
+    /// equality is an additional conservative check, not a FW-idle fence.
+    /// Exclude competing CPU producers, GPU admission and recovery while
+    /// rebinding. The supplied aliases retain new()'s coherent mapping contract,
+    /// including on error. No whole-firmware idle wait is required.
+    pub unsafe fn resume(
+        state: &'a RingState,
+        ring: &'a mut [Le64],
+        stamp: &'a AtomicU32,
+        progress: QueueProgress,
+    ) -> Result<Self, Error> {
+        if state as *const RingState as usize != progress.state_address
+            || ring.as_ptr() as usize != progress.ring_address
+            || stamp as *const AtomicU32 as usize != progress.stamp_address
+            || ring.len() != progress.ring_size
+            || state.ring_size as usize != progress.ring_size
+            || state.cpu_wptr.load(Ordering::Acquire) != progress.write
+            || state.gpu_rptr.load(Ordering::Acquire) != progress.write
+            || state.gpu_doneptr.load(Ordering::Acquire) != progress.write
+            || stamp.load(Ordering::Acquire) != progress.last.value()
+        {
+            return Err(Error::CorruptRing);
+        }
+        Ok(Self {
+            state,
+            ring,
+            stamp,
+            queue: progress.queue,
+            pipe: progress.pipe,
+            event_slot: progress.event_slot,
+            write: progress.write,
+            free: progress.free,
+            last: progress.last,
+            pending: None,
+            new: progress.new,
+            faulted: false,
+        })
     }
 
     /// Publish previously encoded, validated jobs. The caller must reserve the

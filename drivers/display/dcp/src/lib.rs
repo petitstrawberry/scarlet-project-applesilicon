@@ -15,6 +15,8 @@
 
 extern crate alloc;
 
+mod import_layout;
+mod imported;
 mod iomfb;
 
 use iomfb::{BandwidthRegisters, Iomfb, OutputRect};
@@ -26,8 +28,10 @@ use core::any::Any;
 use core::mem;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
-use scarlet::device::graphics::output::{DisplayOutput, DisplayRegion};
-use scarlet::device::graphics::{FramebufferConfig, GraphicsDevice, PixelFormat};
+use scarlet::device::graphics::output::DisplayRegion;
+use scarlet::device::graphics::{
+    FramebufferConfig, GpuDisplayResource, GpuPresentOptions, GraphicsDevice, PixelFormat,
+};
 use scarlet::device::iommu::IommuStreamId;
 use scarlet::device::manager::{DeviceManager, DriverPriority, is_probe_defer, probe_defer};
 use scarlet::device::platform::resource::PlatformDeviceResourceType;
@@ -211,7 +215,8 @@ fn iomfb_registers(
                 .end
                 .checked_sub(resource.start)
                 .and_then(|length| length.checked_add(1))
-                .ok_or("apple-dcp: invalid display register resource")? as usize;
+                .ok_or("apple-dcp: invalid display register resource")?
+                as usize;
             Ok((resource.start, size))
         })
         .collect::<Result<Vec<_>, &'static str>>()?;
@@ -621,6 +626,8 @@ struct DcpState {
     iomfb: Iomfb,
     front: usize,
     destination: OutputRect,
+    imported: Option<imported::ImportedScanouts>,
+    surface_fault: bool,
 }
 
 pub struct AppleDcpGraphics {
@@ -628,6 +635,10 @@ pub struct AppleDcpGraphics {
     scanout: [ContiguousPages; 2],
     scanout_dva: [u64; 2],
     state: Mutex<DcpState>,
+    // Snapshot getters run under the generic display's IRQ-disabled handoff.
+    // bit0 = last native front, bit1 = imported front, bit2 = surface fault.
+    // Publish only after D589 or a fault; never take the task mutex there.
+    scanout_status: AtomicUsize,
     _rtkit: Arc<AppleRtkit>,
     _dcp_table: Arc<IrqSpinLock<DartPageTable>>,
     _display_table: Arc<IrqSpinLock<DartPageTable>>,
@@ -642,6 +653,27 @@ pub struct AppleDcpGraphics {
 }
 
 impl AppleDcpGraphics {
+    fn check_surface(state: &DcpState) -> Result<(), &'static str> {
+        if state.surface_fault
+            || state
+                .imported
+                .as_ref()
+                .is_some_and(|imports| imports.faulted)
+        {
+            Err("apple-dcp: surface fault retains scanout owners")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn native_replaced(&self, state: &mut DcpState, front: usize) {
+        state.front = front;
+        if let Some(imports) = &mut state.imported {
+            imports.native_replaced();
+        }
+        self.scanout_status.store(front, Ordering::Release);
+    }
+
     fn present_external_mirror(&self, index: usize) {
         if !self.external_mirror.load(Ordering::Acquire) {
             return;
@@ -740,8 +772,11 @@ impl GraphicsDevice for AppleDcpGraphics {
     }
 
     fn get_framebuffer_address(&self) -> Result<u64, &'static str> {
-        let front = self.state.lock().front;
-        Ok(self.scanout[front ^ 1].as_paddr())
+        let status = self.scanout_status.load(Ordering::Acquire);
+        if status & 4 != 0 {
+            return Err("apple-dcp: surface fault retains scanout owners");
+        }
+        Ok(self.scanout[(status & 1) ^ 1].as_paddr())
     }
 
     fn present_framebuffer_region(
@@ -751,6 +786,7 @@ impl GraphicsDevice for AppleDcpGraphics {
         _region: DisplayRegion,
     ) -> Result<(), &'static str> {
         let mut state = self.state.lock();
+        Self::check_surface(&state)?;
         let back = state.front ^ 1;
         if physical_addr != self.scanout[back].as_paddr()
             || config.width != self.config.width
@@ -763,17 +799,24 @@ impl GraphicsDevice for AppleDcpGraphics {
 
         self.clean_scanout_regions(&self.scanout[back], &[])?;
         let destination = state.destination;
-        let swap_id = state.iomfb.swap_start()?;
-        state.iomfb.swap_submit(
-            swap_id,
-            self.scanout_dva[back],
-            self.config.width,
-            self.config.height,
-            self.config.stride,
-            destination,
-        )?;
-        state.iomfb.wait_swap_complete(swap_id)?;
-        state.front = back;
+        let result = (|| {
+            let swap_id = state.iomfb.swap_start()?;
+            state.iomfb.swap_submit(
+                swap_id,
+                self.scanout_dva[back],
+                self.config.width,
+                self.config.height,
+                self.config.stride,
+                destination,
+            )?;
+            state.iomfb.wait_swap_complete(swap_id)
+        })();
+        if let Err(error) = result {
+            state.surface_fault = true;
+            self.scanout_status.fetch_or(4, Ordering::Release);
+            return Err(error);
+        }
+        self.native_replaced(&mut state, back);
         // Commit the internal panel first. An external link failure can then
         // delay this call once, but cannot leave the visible internal frame
         // permanently behind the compositor's front-buffer state.
@@ -786,7 +829,12 @@ impl GraphicsDevice for AppleDcpGraphics {
     }
 
     fn front_scanout_buffer(&self) -> Option<usize> {
-        Some(self.state.lock().front)
+        let status = self.scanout_status.load(Ordering::Acquire);
+        if status & 6 != 0 {
+            None
+        } else {
+            Some(status & 1)
+        }
     }
 
     fn get_scanout_buffer_info(
@@ -819,24 +867,117 @@ impl GraphicsDevice for AppleDcpGraphics {
             .ok_or("apple-dcp: invalid scanout DVA index")?;
 
         let mut state = self.state.lock();
-        if index == state.front {
+        Self::check_surface(&state)?;
+        if index == state.front
+            && !state
+                .imported
+                .as_ref()
+                .is_some_and(|imports| imports.has_front())
+        {
             return Err("apple-dcp: scanout buffer is already front-most");
         }
 
         self.clean_scanout_regions(scanout, regions)?;
         let destination = state.destination;
-        let swap_id = state.iomfb.swap_start()?;
-        state.iomfb.swap_submit(
-            swap_id,
-            dva,
-            self.config.width,
-            self.config.height,
-            self.config.stride,
-            destination,
-        )?;
-        state.iomfb.wait_swap_complete(swap_id)?;
-        state.front = index;
+        let result = (|| {
+            let swap_id = state.iomfb.swap_start()?;
+            state.iomfb.swap_submit(
+                swap_id,
+                dva,
+                self.config.width,
+                self.config.height,
+                self.config.stride,
+                destination,
+            )?;
+            state.iomfb.wait_swap_complete(swap_id)
+        })();
+        if let Err(error) = result {
+            state.surface_fault = true;
+            self.scanout_status.fetch_or(4, Ordering::Release);
+            return Err(error);
+        }
+        self.native_replaced(&mut state, index);
         self.present_external_mirror(index);
+        Ok(())
+    }
+
+    fn present_gpu_resource_region_with_options(
+        &self,
+        resource: GpuDisplayResource,
+        region: DisplayRegion,
+        options: GpuPresentOptions,
+    ) -> Result<(), &'static str> {
+        // This path executes after the generic IRQ-guarded ownership handoff.
+        // GPU completion/visibility is the producer's responsibility. The
+        // swapchain promise prevents CPU/GPU writes while DCP reads the front.
+        if !options.is_swapchain_buffer() {
+            return Err("apple-dcp: direct import requires swapchain lifetime guarantee");
+        }
+        if self.external_mirror.load(Ordering::Acquire) {
+            return Err("apple-dcp: imported external mirror is not supported");
+        }
+        let backing = resource
+            .linear_backing()
+            .ok_or("apple-dcp: imported resource must be linear")?;
+        if backing.format() != PixelFormat::BGRA8888
+            || resource.width() != self.config.width
+            || resource.height() != self.config.height
+            || region.width == 0
+            || region.height == 0
+            || region
+                .x
+                .checked_add(region.width)
+                .is_none_or(|end| end > resource.width())
+            || region
+                .y
+                .checked_add(region.height)
+                .is_none_or(|end| end > resource.height())
+        {
+            return Err("apple-dcp: imported resource does not match display mode");
+        }
+        // Declare retired owners before the lock so every return drops that
+        // lock first. No physical owner destruction runs inside DcpState.
+        let mut retired = [None, None];
+        let mut state = self.state.lock();
+        Self::check_surface(&state)?;
+        let stride = backing.stride();
+        let imports = state
+            .imported
+            .as_mut()
+            .ok_or("apple-dcp: imported scanout is unavailable")?;
+        let prepared = imports.prepare(backing, resource.width(), resource.height(), &mut retired);
+        if prepared.is_err() && imports.faulted {
+            self.scanout_status.fetch_or(4, Ordering::Release);
+        }
+        let (index, dva) = prepared?;
+        let destination = state.destination;
+        arch::io_wmb();
+        let result = (|| {
+            let swap_id = state.iomfb.swap_start()?;
+            state.iomfb.swap_submit(
+                swap_id,
+                dva,
+                resource.width(),
+                resource.height(),
+                stride,
+                destination,
+            )?;
+            state.iomfb.wait_swap_complete(swap_id)
+        })();
+        if let Err(error) = result {
+            // A408 may have reached firmware even when the reply was lost.
+            // Keep both owners/mappings and forbid any further surface swaps.
+            state.surface_fault = true;
+            self.scanout_status.fetch_or(4, Ordering::Release);
+            return Err(error);
+        }
+        state
+            .imported
+            .as_mut()
+            .expect("retained imports")
+            .completed(index);
+        self.scanout_status
+            .store(state.front | 2, Ordering::Release);
         Ok(())
     }
 
@@ -874,10 +1015,6 @@ impl GraphicsDevice for AppleDcpGraphics {
         }
         self.brightness_percent.store(percent, Ordering::Release);
         Ok(())
-    }
-
-    fn get_outputs(&self) -> Vec<&dyn DisplayOutput> {
-        Vec::new()
     }
 }
 
@@ -1175,15 +1312,36 @@ fn probe_fn(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     iomfb.start()?;
     iomfb.power_on()?;
 
+    let imported = if device.compatible().contains(&"apple,t8103-dcp") {
+        match imported::ImportedScanouts::new(
+            Arc::clone(&dcp_table),
+            Arc::clone(&display_table),
+            Arc::clone(&dcp_dart),
+            Arc::clone(&display_dart),
+            dva_base,
+        ) {
+            Ok(imports) => Some(imports),
+            Err(error) => {
+                println!("[apple-dcp] GPU import unavailable: {}", error);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let graphics = Arc::new(AppleDcpGraphics {
         config: config.clone(),
         scanout: [scanout0, scanout1],
         scanout_dva,
+        scanout_status: AtomicUsize::new(0),
         state: Mutex::new(DcpState {
             _iboot: iboot,
             iomfb,
             front: 0,
             destination,
+            imported,
+            surface_fault: false,
         }),
         _rtkit: rtkit,
         _dcp_table: dcp_table,

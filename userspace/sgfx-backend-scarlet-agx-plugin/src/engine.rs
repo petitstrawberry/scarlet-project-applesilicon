@@ -1,4 +1,6 @@
 use crate::boundary::ir_error;
+use crate::programmable::{self, Draw, Pass, PipelineCache};
+use agx_submit_wire::native::MAX_CLEAR_DIMENSION;
 use sgfx_backend_abi as abi;
 use sgfx_core::ir;
 
@@ -10,12 +12,36 @@ pub(crate) trait Transport {
     type Image;
     type Buffer;
     type Import;
+    type Program;
+    fn supports_draw(&self) -> bool {
+        false
+    }
+    fn compile_pipeline(
+        &self,
+        _: &ir::ShaderModuleDesc,
+        _: &str,
+        _: &ir::ShaderModuleDesc,
+        _: &str,
+    ) -> Result<Self::Program, i32> {
+        Err(abi::UNSUPPORTED)
+    }
+    fn draw(
+        &self,
+        _: &mut Self::Image,
+        _: &Self::Program,
+        _: [f32; 4],
+        _: Draw,
+    ) -> Result<(), i32> {
+        Err(abi::UNSUPPORTED)
+    }
     fn supports_upload(&self) -> bool;
     fn supports_readback(&self) -> bool;
+    fn supports_clear(&self) -> bool;
     fn allocate_image(&self, desc: ir::TextureDesc) -> Result<Self::Image, i32>;
     fn allocate_buffer(&self, desc: ir::BufferDesc) -> Result<Self::Buffer, i32>;
     fn upload(&self, image: &mut Self::Image, write: ir::TextureWrite<'_>) -> Result<(), i32>;
     fn write(&self, buffer: &mut Self::Buffer, offset: u64, bytes: &[u8]) -> Result<(), i32>;
+    fn clear(&self, image: &mut Self::Image, rgba: [f32; 4]) -> Result<(), i32>;
     fn image_info(&self, image: &Self::Image) -> Result<abi::ImageInfo, i32>;
     fn readback(
         &self,
@@ -45,6 +71,7 @@ pub(crate) struct Engine<T: Transport> {
     revision: u64,
     textures: Vec<Texture<T::Image>>,
     buffers: Vec<Buffer<T::Buffer>>,
+    programs: PipelineCache<T::Program>,
     pub(crate) transport: T,
     pub(crate) poisoned: bool,
 }
@@ -63,6 +90,35 @@ fn texture_supported(desc: ir::TextureDesc) -> Result<(), i32> {
         return Err(abi::UNSUPPORTED);
     }
     Ok(())
+}
+
+fn clear_pass(table: &ir::ResourceTable, pass: ir::RenderPassDesc<'_>) -> Result<[f32; 4], i32> {
+    if pass.depth_attachment().is_some() || pass.color_attachments().count() != 1 {
+        return Err(abi::UNSUPPORTED);
+    }
+    let desc = table.texture(pass.target()).map_err(ir_error)?;
+    texture_supported(desc)?;
+    if !desc.usage().contains(ir::TextureUsage::RENDER_ATTACHMENT) {
+        return Err(abi::INVALID);
+    }
+    let area = pass.area();
+    if area.x() != 0
+        || area.y() != 0
+        || area.width() != desc.extent().width()
+        || area.height() != desc.extent().height()
+        || area.width() > MAX_CLEAR_DIMENSION
+        || area.height() > MAX_CLEAR_DIMENSION
+        || pass.store() != ir::StoreOp::Store
+    {
+        return Err(abi::UNSUPPORTED);
+    }
+    match pass.load() {
+        ir::LoadOp::Clear(color) if color.components().iter().all(|value| value.is_finite()) => {
+            Ok(color.components())
+        }
+        ir::LoadOp::Clear(_) => Err(abi::INVALID),
+        _ => Err(abi::UNSUPPORTED),
+    }
 }
 
 pub(crate) fn validate_pixels(
@@ -124,6 +180,7 @@ impl<T: Transport> Engine<T> {
             revision,
             textures: Vec::new(),
             buffers: Vec::new(),
+            programs: PipelineCache::new(),
             transport,
             poisoned: false,
         };
@@ -273,9 +330,29 @@ impl<T: Transport> Engine<T> {
             let commands = unsafe { ir::CommandBuffer::from_abi(&self.table, self.source, batch) }
                 .map_err(ir_error)?;
             let mut reader = commands.command_reader();
+            let mut pass: Option<Pass> = None;
             while let Some(command) = reader.next_command().map_err(ir_error)? {
                 match command {
+                    ir::Command::BeginRenderPass(desc) => {
+                        if pass.is_some() {
+                            return Err(abi::INVALID);
+                        }
+                        if !self.transport.supports_clear() {
+                            return Err(abi::UNSUPPORTED);
+                        }
+                        let rgba = clear_pass(&self.table, *desc)?;
+                        let texture = self.table.texture(desc.target()).map_err(ir_error)?;
+                        pass = Some(Pass::new(desc.target().id(), texture.extent(), rgba));
+                    }
+                    ir::Command::EndRenderPass => {
+                        if pass.take().is_none() {
+                            return Err(abi::INVALID);
+                        }
+                    }
                     ir::Command::WriteTexture { texture, write } => {
+                        if pass.is_some() {
+                            return Err(abi::INVALID);
+                        }
                         if !self.transport.supports_upload() {
                             return Err(abi::UNSUPPORTED);
                         }
@@ -299,6 +376,9 @@ impl<T: Transport> Engine<T> {
                         offset,
                         data,
                     } => {
+                        if pass.is_some() {
+                            return Err(abi::INVALID);
+                        }
                         let desc = self.table.buffer(*buffer).map_err(ir_error)?;
                         if !desc.usage().contains(ir::BufferUsage::COPY_DST)
                             || data.is_empty()
@@ -310,19 +390,65 @@ impl<T: Transport> Engine<T> {
                             return Err(abi::INVALID);
                         }
                     }
-                    // Rendering is routed here only once the native AGX job
-                    // encoder exists; there is no software rendering path.
+                    ir::Command::SetProgrammablePipeline(pipeline) => {
+                        if !self.transport.supports_draw() {
+                            return Err(abi::UNSUPPORTED);
+                        }
+                        let active = pass.as_mut().ok_or(abi::INVALID)?;
+                        let desc = self
+                            .table
+                            .programmable_render_pipeline_shared(*pipeline)
+                            .map_err(ir_error)?;
+                        programmable::validate_pipeline(&desc)?;
+                        active.select(pipeline.id());
+                    }
+                    ir::Command::Draw {
+                        vertex_count,
+                        first_vertex,
+                    } => {
+                        pass.as_mut()
+                            .ok_or(abi::INVALID)?
+                            .draw(*vertex_count, *first_vertex)?;
+                    }
+                    ir::Command::DrawInstanced {
+                        vertex_count,
+                        first_vertex,
+                        instance_count: 1,
+                        first_instance: 0,
+                    } => {
+                        pass.as_mut()
+                            .ok_or(abi::INVALID)?
+                            .draw(*vertex_count, *first_vertex)?;
+                    }
+                    ir::Command::SetViewport(viewport) => {
+                        pass.as_ref().ok_or(abi::INVALID)?.viewport(*viewport)?;
+                    }
+                    ir::Command::SetScissor(scissor) => {
+                        pass.as_ref().ok_or(abi::INVALID)?.scissor(*scissor)?;
+                    }
                     _ => return Err(abi::UNSUPPORTED),
                 }
+            }
+            if pass.is_some() {
+                return Err(abi::INVALID);
             }
             // Prepare the complete resource set before any upload. This pass
             // borrows just the table field, leaving the independent caches mutable.
             let mut reader = commands.command_reader();
+            let mut pipeline = None;
             while let Some(command) = reader.next_command().map_err(ir_error)? {
                 match command {
-                    ir::Command::WriteTexture { texture, .. } => {
+                    ir::Command::WriteTexture { .. } | ir::Command::BeginRenderPass(_) => {
+                        if matches!(command, ir::Command::BeginRenderPass(_)) {
+                            pipeline = None;
+                        }
+                        let texture = match command {
+                            ir::Command::WriteTexture { texture, .. } => *texture,
+                            ir::Command::BeginRenderPass(pass) => pass.target(),
+                            _ => return Err(abi::INVALID),
+                        };
                         let id = texture.id();
-                        let desc = self.table.texture(*texture).map_err(ir_error)?;
+                        let desc = self.table.texture(texture).map_err(ir_error)?;
                         if !self.textures.iter().any(|r| r.id == id) {
                             self.textures
                                 .try_reserve(1)
@@ -334,6 +460,18 @@ impl<T: Transport> Engine<T> {
                                 imported: false,
                             });
                         }
+                    }
+                    ir::Command::EndRenderPass
+                    | ir::Command::SetScissor(_)
+                    | ir::Command::SetViewport(_) => {}
+                    ir::Command::SetProgrammablePipeline(value) => {
+                        pipeline = Some(value.id());
+                    }
+                    ir::Command::Draw { .. } | ir::Command::DrawInstanced { .. } => {
+                        let id = pipeline.ok_or(abi::INVALID)?;
+                        self.programs.prepare(&self.table, id, |vs, ve, fs, fe| {
+                            self.transport.compile_pipeline(vs, ve, fs, fe)
+                        })?;
                     }
                     ir::Command::WriteBuffer { buffer, .. } => {
                         let id = buffer.id();
@@ -351,10 +489,46 @@ impl<T: Transport> Engine<T> {
             }
             let mut reader = commands.command_reader();
             while let Some(command) = reader.next_command().map_err(ir_error)? {
-                // A native call can modify a prefix before reporting failure.
-                // Treat that first call as possibly changed, never as rejected.
-                changed = true;
                 match command {
+                    ir::Command::BeginRenderPass(desc) => {
+                        let rgba = clear_pass(&self.table, *desc)?;
+                        let texture = self.table.texture(desc.target()).map_err(ir_error)?;
+                        pass = Some(Pass::new(desc.target().id(), texture.extent(), rgba));
+                    }
+                    ir::Command::SetProgrammablePipeline(pipeline) => {
+                        pass.as_mut().ok_or(abi::INVALID)?.select(pipeline.id());
+                    }
+                    ir::Command::Draw {
+                        vertex_count,
+                        first_vertex,
+                    }
+                    | ir::Command::DrawInstanced {
+                        vertex_count,
+                        first_vertex,
+                        ..
+                    } => {
+                        pass.as_mut()
+                            .ok_or(abi::INVALID)?
+                            .draw(*vertex_count, *first_vertex)?;
+                    }
+                    ir::Command::SetScissor(_) | ir::Command::SetViewport(_) => {}
+                    ir::Command::EndRenderPass => {
+                        let active = pass.take().ok_or(abi::INVALID)?;
+                        let image = &mut self
+                            .textures
+                            .iter_mut()
+                            .find(|r| r.id == active.target)
+                            .ok_or(abi::INVALID)?
+                            .image;
+                        if let Some(draw) = active.draw {
+                            let program = self.programs.get(draw.pipeline)?;
+                            changed = true;
+                            self.transport.draw(image, program, active.clear, draw)?;
+                        } else {
+                            changed = true;
+                            self.transport.clear(image, active.clear)?;
+                        }
+                    }
                     ir::Command::WriteTexture { texture, write } => {
                         let image = &mut self
                             .textures
@@ -362,6 +536,9 @@ impl<T: Transport> Engine<T> {
                             .find(|r| r.id == texture.id())
                             .ok_or(abi::INVALID)?
                             .image;
+                        // A native call can modify a prefix before reporting
+                        // failure, including on its first invocation.
+                        changed = true;
                         self.transport.upload(image, *write)?;
                     }
                     ir::Command::WriteBuffer {
@@ -375,6 +552,7 @@ impl<T: Transport> Engine<T> {
                             .find(|r| r.id == buffer.id())
                             .ok_or(abi::INVALID)?
                             .buffer;
+                        changed = true;
                         self.transport.write(buffer, *offset, data)?;
                     }
                     _ => return Err(abi::UNSUPPORTED),

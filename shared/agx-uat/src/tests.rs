@@ -48,6 +48,99 @@ unsafe impl TableStore for Arena {
 }
 
 #[test]
+fn reprotect_preserves_discontiguous_backing_and_never_allocates_tables() {
+    for half in [Half::User, Half::Kernel] {
+        let mut arena = Arena::new(3);
+        let mut root = Root::new(&mut arena, half).unwrap();
+        let start = if half == Half::User {
+            0x100000000
+        } else {
+            0xffff_ffa0_0000_0000
+        };
+        root.prepare(&mut arena, start, 2 * PAGE_SIZE).unwrap();
+        root.map(
+            &mut arena,
+            start,
+            &[
+                PhysicalSpan {
+                    address: 0x8_0000_0000,
+                    length: PAGE_SIZE,
+                },
+                PhysicalSpan {
+                    address: 0x9_0000_0000,
+                    length: PAGE_SIZE,
+                },
+            ],
+            Protection::FirmwarePrivateReadWrite,
+        )
+        .unwrap();
+        let count = arena.tables.len();
+        root.reprotect(
+            &mut arena,
+            start,
+            2 * PAGE_SIZE,
+            Protection::FirmwarePrivateReadWrite,
+            Protection::FirmwareSharedReadWrite,
+        )
+        .unwrap();
+        assert_eq!(arena.tables.len(), count);
+        assert_eq!(root.translate(&arena, start + 7), Ok(0x8_0000_0007));
+        assert_eq!(
+            root.translate(&arena, start + PAGE_SIZE + 13),
+            Ok(0x9_0000_000d)
+        );
+        let (table, index) = root.leaf(&arena, half.offset(start).unwrap()).unwrap();
+        let non_global = if half == Half::User { 1 << 11 } else { 0 };
+        assert_eq!(
+            arena.table(table).unwrap().entry(index),
+            Protection::FirmwareSharedReadWrite
+                .pte(0x8_0000_0000)
+                .unwrap()
+                | non_global
+        );
+    }
+}
+
+#[test]
+fn reprotect_rejects_mismatched_tail_without_changing_prefix() {
+    let mut arena = Arena::new(3);
+    let mut root = Root::new(&mut arena, Half::Kernel).unwrap();
+    let start = 0xffff_ffa0_0000_0000;
+    root.prepare(&mut arena, start, 2 * PAGE_SIZE).unwrap();
+    for (offset, protection) in [
+        (0, Protection::FirmwarePrivateReadWrite),
+        (PAGE_SIZE, Protection::FirmwareSharedReadWrite),
+    ] {
+        root.map(
+            &mut arena,
+            start + offset,
+            &[PhysicalSpan {
+                address: 0x8_0000_0000 + offset,
+                length: PAGE_SIZE,
+            }],
+            protection,
+        )
+        .unwrap();
+    }
+    let (table, index) = root
+        .leaf(&arena, Half::Kernel.offset(start).unwrap())
+        .unwrap();
+    let original = arena.table(table).unwrap().entry(index);
+    assert_eq!(
+        root.reprotect(
+            &mut arena,
+            start,
+            2 * PAGE_SIZE,
+            Protection::FirmwarePrivateReadWrite,
+            Protection::FirmwareSharedReadWrite
+        ),
+        Err(Error::ProtectionMismatch)
+    );
+    assert_eq!(arena.table(table).unwrap().entry(index), original);
+    assert_eq!(root.translate(&arena, start), Ok(0x8_0000_0000));
+}
+
+#[test]
 fn m1_permissions_match_asahi_protection_records() {
     // Independently transcribed AP/high-bit/AttrIndex combinations from
     // Asahi pgtable.rs prot::{PROT_GPU_SHARED_*, PROT_*FW*}.
@@ -63,6 +156,12 @@ fn m1_permissions_match_asahi_protection_records() {
         Protection::FirmwareGpuSharedReadWrite.pte(0).unwrap(),
         0x00e0_0000_0000_040b
     );
+    // Asahi PROT_GPU_RO_FW_PRIV_RW.as_uncached(): only AttrIndex changes.
+    let private = Protection::FirmwareWriteGpuReadPrivate.pte(0).unwrap();
+    let shared = Protection::FirmwareWriteGpuReadShared.pte(0).unwrap();
+    assert_eq!(shared, 0x00e0_0000_0000_044b);
+    assert_eq!(shared ^ private, 2 << 2);
+    assert_eq!((shared >> 6) & 3, 1); // Do not grant GPU write access.
     assert_eq!(
         Protection::FirmwarePrivateReadWrite.pte(0).unwrap(),
         0x00c0_0000_0000_0443
@@ -324,4 +423,135 @@ fn unmap_rejection_preserves_the_live_prefix_and_detects_corrupt_tables() {
     assert_eq!(root.translate(&arena, PAGE_SIZE), Ok(0x8_0000_0000));
     arena.table(root.physical_address()).unwrap().entries[0].store(1, Ordering::Release);
     assert_eq!(root.translate(&arena, PAGE_SIZE), Err(Error::CorruptTable));
+}
+
+#[test]
+fn validate_mapping_checks_scatter_tail_permissions_and_ng_without_side_effects() {
+    for half in [Half::User, Half::Kernel] {
+        let mut arena = Arena::new(4);
+        let mut root = Root::new(&mut arena, half).unwrap();
+        let start = (if half == Half::User {
+            0
+        } else {
+            0xffff_ffa0_0000_0000
+        }) + (1 << 25)
+            - PAGE_SIZE;
+        let spans = [
+            PhysicalSpan {
+                address: 0x8_0000_0000,
+                length: PAGE_SIZE,
+            },
+            PhysicalSpan {
+                address: 0x9_0000_0000,
+                length: 2 * PAGE_SIZE,
+            },
+        ];
+        let length = 3 * PAGE_SIZE;
+        root.prepare(&mut arena, start, length).unwrap();
+        root.map(&mut arena, start, &spans, Protection::GpuReadWrite)
+            .unwrap();
+        arena.dirty.fill(false);
+        let tables = arena.tables.len();
+        assert_eq!(
+            root.validate_mapping(&arena, start, &spans, Protection::GpuReadWrite),
+            Ok(length)
+        );
+        let mut wrong = spans;
+        wrong[1].address += PAGE_SIZE;
+        assert_eq!(
+            root.validate_mapping(&arena, start, &wrong, Protection::GpuReadWrite),
+            Err(Error::ProtectionMismatch)
+        );
+        assert_eq!(
+            root.validate_mapping(&arena, start, &spans, Protection::GpuReadOnly),
+            Err(Error::ProtectionMismatch)
+        );
+        // The prefix remains mapped when a bad tail/protection prevents the
+        // caller from proceeding to unmap. Check every physical page.
+        assert_eq!(root.translate(&arena, start), Ok(spans[0].address));
+        assert_eq!(
+            root.translate(&arena, start + PAGE_SIZE),
+            Ok(spans[1].address)
+        );
+        assert_eq!(
+            root.translate(&arena, start + 2 * PAGE_SIZE),
+            Ok(spans[1].address + PAGE_SIZE)
+        );
+        assert_eq!(arena.tables.len(), tables);
+        assert!(arena.dirty.iter().all(|dirty| !*dirty));
+        let (table, index) = root
+            .leaf(&arena, half.offset(start + 2 * PAGE_SIZE).unwrap())
+            .unwrap();
+        let entry = &arena.table(table).unwrap().entries[index];
+        let original = entry.load(Ordering::Acquire);
+        entry.store(original ^ (1 << 11), Ordering::Release);
+        assert_eq!(
+            root.validate_mapping(&arena, start, &spans, Protection::GpuReadWrite),
+            Err(Error::ProtectionMismatch)
+        );
+        entry.store(original | (1 << 40), Ordering::Release);
+        assert_eq!(
+            root.validate_mapping(&arena, start, &spans, Protection::GpuReadWrite),
+            Err(Error::ProtectionMismatch)
+        );
+        entry.store(original, Ordering::Release);
+        assert_eq!(
+            root.validate_mapping(&arena, start, &spans, Protection::GpuReadWrite),
+            Ok(length)
+        );
+        assert!(arena.dirty.iter().all(|dirty| !*dirty));
+        root.unmap(&mut arena, start, length).unwrap();
+        assert_eq!(
+            root.validate_mapping(&arena, start, &spans, Protection::GpuReadWrite),
+            Err(Error::NotMapped)
+        );
+    }
+}
+
+#[test]
+fn validate_mapping_rejects_invalid_metadata_before_any_table_access_or_mutation() {
+    let mut arena = Arena::new(1);
+    let root = Root::new(&mut arena, Half::User).unwrap();
+    arena.dirty.fill(false);
+    assert_eq!(
+        root.validate_mapping(&arena, PAGE_SIZE, &[], Protection::GpuReadWrite),
+        Err(Error::Empty)
+    );
+    for (span, error) in [
+        (
+            PhysicalSpan {
+                address: 1 << 40,
+                length: PAGE_SIZE,
+            },
+            Error::Address,
+        ),
+        (
+            PhysicalSpan {
+                address: PAGE_SIZE + 1,
+                length: PAGE_SIZE,
+            },
+            Error::Alignment,
+        ),
+        (
+            PhysicalSpan {
+                address: PAGE_SIZE,
+                length: 0,
+            },
+            Error::Empty,
+        ),
+        (
+            PhysicalSpan {
+                address: PAGE_SIZE,
+                length: PAGE_SIZE + 1,
+            },
+            Error::Alignment,
+        ),
+    ] {
+        assert_eq!(
+            root.validate_mapping(&arena, PAGE_SIZE, &[span], Protection::GpuReadWrite),
+            Err(error)
+        );
+    }
+    assert_eq!(arena.tables.len(), 1);
+    assert!(arena.dirty.iter().all(|dirty| !*dirty));
 }

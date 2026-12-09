@@ -1,0 +1,20 @@
+Source-built compiler: Mesa 335d5698dca1d1b9d11ef18cf5f523cc0f7f58fb
+https://gitlab.freedesktop.org/mesa/mesa.git
+
+Compiler wrappers and standalone platform port: Copyright 2026 Scarlet contributors.
+NIR lowering and XML state construction follow MIT-licensed Mesa files:
+ src/asahi/compiler/agx_compile.c (Mesa contributors)
+ src/asahi/lib/agx_nir_lower_uvs.c (Copyright 2024 Valve Corporation)
+ src/asahi/lib/agx_linker.c (Copyright 2024 Alyssa Rosenzweig)
+ src/asahi/vulkan/hk_shader.c and src/gallium/drivers/asahi/agx_state.c
+ src/c11/impl/threads_posix.c: Copyright yohhoy 2012, BSL-1.0.
+All original source notices are retained in the source overlay.
+Mesa's MIT permission notice is in LICENSE-MESA.
+
+Native TLS support compiles LLVM compiler-rt/lib/builtins/emutls.c from the
+Scarlet SDK's pinned LLVM source, SHA256
+a4437f3e329a0835adbc7df38e36df12f358d05c073b11813c409f849c2345d2.
+This source is Apache-2.0 WITH LLVM-exception; the full notice is LICENSE-LLVM.
+It uses real pthread keys/destructors; the compiler does not replace TLS with
+shared process-global variables. No binary dumps or canned caller shader code
+are used.

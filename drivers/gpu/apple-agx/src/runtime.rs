@@ -23,7 +23,14 @@ use scarlet_driver_apple_pmgr::{PmgrDomain, pmgr_get_domain_by_phandle};
 
 static DEVICE: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
 static WORK: Waker = Waker::new_uninterruptible("agx-service");
+static CLEAR_PENDING: AtomicBool = AtomicBool::new(false);
 const POLL_INTERVAL_NS: u64 = 10_000_000;
+
+fn clear_ready() {
+    // Called at admission: no locks, allocations or GPU execution here.
+    CLEAR_PENDING.store(true, Ordering::Release);
+    WORK.wake_one();
+}
 
 struct Runtime {
     backend: Arc<Backend>,
@@ -75,6 +82,7 @@ fn probe(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
     // obtains only usable EFI memory from Limine, never these reserved ranges.
     let calibration = unsafe { firmware.map_calibration(device) }?;
     power.enable()?;
+    let core_mask = crate::resources::read_core_mask(device)?;
     let boot = Arc::new(Mutex::new(unsafe {
         Bootstrap::new(Arc::clone(&asc), firmware.compat, firmware.regions)
     }?));
@@ -104,16 +112,28 @@ fn probe(device: &PlatformDeviceInfo) -> Result<(), &'static str> {
         firmware.regions.pagetables().address,
         firmware.regions.handoff().address
     );
-    let result = unsafe { backend.boot.lock().start(calibration.blobs()) };
+    let result = {
+        let mut boot = backend.boot.lock();
+        unsafe { boot.start(calibration.blobs()) }
+            .and_then(|()| unsafe { boot.probe_execution() })
+            .and_then(|()| unsafe { boot.probe_clear(core_mask) })
+    };
     match result {
         Ok(()) => {
             backend.initialized();
+            backend.set_clear_waker(clear_ready)?;
             asc.set_rx_ready_handler(Some(runtime.clone()));
             let worker = task::new_kernel_task(String::from("agx-service"), 1, worker);
             worker.init();
             scheduler::add_task(worker, scarlet::arch::get_cpu().get_cpuid());
+            // The connected worker owns accepted submissions through both
+            // event-notified stamps and verified image unmap/TLB retirement.
+            unsafe { backend.enable_clear_executor() }?;
+            // Draw uses the same independently driven, owned two-queue path;
+            // native admission additionally pins/validates non-mappable code.
+            unsafe { backend.enable_draw_executor() }?;
             println!(
-                "[apple-agx] firmware Initialize consumed; native memory/transfers ready on {}",
+                "[apple-agx] native memory/transfers and owned GPU graphics queue ready on {}",
                 name
             );
         }
@@ -133,6 +153,7 @@ fn worker() {
     };
     loop {
         runtime.pending.store(false, Ordering::Release);
+        CLEAR_PENDING.store(false, Ordering::Release);
         let result = runtime.backend.boot.lock().service_bounded();
         match result {
             Ok(pending) => {
@@ -150,10 +171,54 @@ fn worker() {
                 return;
             }
         }
+        if let Some(pending) = runtime.backend.take_pending_clear() {
+            if pending.command().is_none() {
+                // Ordered empty checkpoints carry no GPU accesses.
+                if unsafe { runtime.backend.complete_clear(pending) }.is_err() {
+                    runtime.asc.set_rx_ready_handler(None);
+                    return;
+                }
+            } else {
+                // Drop every firmware/UAT lock before generic completion can
+                // release physical owners or invoke resource destructors.
+                let result = runtime.backend.boot.lock().execute_native(&pending);
+                match result {
+                    Ok(()) => {
+                        if unsafe { runtime.backend.complete_clear(pending) }.is_err() {
+                            runtime.asc.set_rx_ready_handler(None);
+                            return;
+                        }
+                    }
+                    Err(crate::bootstrap::ClearRunError::Unstarted(reason)) => {
+                        println!("[apple-agx] clear preparation rejected: {}", reason);
+                        if unsafe {
+                            runtime.backend.reject_unstarted_clear(
+                                pending,
+                                scarlet::device::gpu::GpuCompletionFailure::Execution,
+                            )
+                        }
+                        .is_err()
+                        {
+                            runtime.asc.set_rx_ready_handler(None);
+                            return;
+                        }
+                    }
+                    Err(crate::bootstrap::ClearRunError::Fault(reason)) => {
+                        println!("[apple-agx] clear failed: {}; DMA owner retained", reason);
+                        runtime.backend.fail_clear(
+                            pending,
+                            scarlet::device::gpu::GpuCompletionFailure::Execution,
+                        );
+                        runtime.asc.set_rx_ready_handler(None);
+                        return;
+                    }
+                }
+            }
+        }
         let Some(task) = task::mytask() else {
             scarlet::arch::instruction::idle();
         };
-        if !runtime.pending.load(Ordering::Acquire) {
+        if !runtime.pending.load(Ordering::Acquire) && !CLEAR_PENDING.load(Ordering::Acquire) {
             WORK.wait_with_timeout(task.get_id(), task.get_trapframe(), Some(POLL_INTERVAL_NS));
         } else {
             // A bounded drain with backlog must give other tasks a turn without

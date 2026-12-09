@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  NIX_CONFIG: |
+    accept-flake-config = true
+
+jobs:
+  kernel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            accept-flake-config = true
+            extra-substituters = https://scarlet-rust-toolchain.cachix.org
+            extra-trusted-public-keys = scarlet-rust-toolchain.cachix.org-1:p+coBExi0nNTIvWF/oM9H9/1/GhwFtqGZ2Vs+4pYl6o=
+      - uses: cachix/cachix-action@v17
+        with:
+          name: scarlet-dev
+          skipPush: true
+      # Every package, image and shell evaluates; the images themselves need
+      # Scarlet's whole userspace, so CI does not build them.
+      - name: Evaluate the flake
+        run: nix flake check
+      # The fixed-output vendored sources of every Cargo build, together, so
+      # one run reports every hash that is out of date.
+      - name: Fetch the vendored Cargo sources
+        run: |
+          nix build --no-link --keep-going -L \
+            .#scarlet-kernel-apple.vendor \
+            .#sgfx-backend-scarlet-agx-plugin.vendor \
+            .#sgfx-agx-smoke.vendor
+      # The release kernel the images boot, and the dev-profile kernel
+      # tools/deploy_m1n1_usb.py boots by default.
+      - name: Build the kernels
+        run: |
+          nix build --no-link --keep-going -L \
+            .#scarlet-kernel-apple \
+            .#scarlet-kernel-apple-debug
+
+  agx-userspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            accept-flake-config = true
+            extra-substituters = https://scarlet-rust-toolchain.cachix.org
+            extra-trusted-public-keys = scarlet-rust-toolchain.cachix.org-1:p+coBExi0nNTIvWF/oM9H9/1/GhwFtqGZ2Vs+4pYl6o=
+      - uses: cachix/cachix-action@v17
+        with:
+          name: scarlet-dev
+          skipPush: true
+      # The source-built Mesa AGX compiler, the audited native SGFX driver
+      # that links it, and the smoke test the images install with it. The
+      # bundle check confirms every file the sgfx-agx bundle copies exists.
+      - name: Build the AGX userspace
+        run: |
+          nix build --no-link --keep-going -L \
+            .#sgfx-backend-scarlet-agx-plugin \
+            .#sgfx-agx-smoke \
+            .#sgfx-agx-bundle-check

@@ -58,6 +58,8 @@ pub struct Uat {
     tables: PmmTables,
     kernel: Root,
     lower: Root,
+    work: Option<Root>,
+    work_published: bool,
     ttbs: Mapping,
     _handoff_mapping: Mapping,
     state: State,
@@ -116,6 +118,8 @@ impl Uat {
             tables,
             kernel,
             lower,
+            work: None,
+            work_published: false,
             ttbs,
             _handoff_mapping: handoff_mapping,
             state: State::Prepared,
@@ -124,6 +128,117 @@ impl Uat {
 
     pub const fn state(&self) -> State {
         self.state
+    }
+
+    /// Prepare the one resident execution VM. Slot zero remains firmware-only.
+    /// The runtime serializes every job through this slot until per-client VMs
+    /// are implemented; no user-provided GPU address enters this interface.
+    pub fn prepare_work_context(&mut self) -> Result<(), &'static str> {
+        if self.state != State::Published || self.work.is_some() {
+            return Err("apple-agx: execution VM preparation in invalid state");
+        }
+        self.work = Some(
+            Root::new(&mut self.tables, Half::User)
+                .map_err(|_| "apple-agx: cannot allocate execution TTBR0")?,
+        );
+        Ok(())
+    }
+
+    /// # Safety
+    /// Retain the backing and this UAT through completion/cache retirement.
+    /// The caller excludes new GPU work and has retired every previous use of
+    /// execution slot 1. Existing mappings must remain unchanged. Retain all
+    /// backing on an error after page-table publication too.
+    pub unsafe fn map_work_lower(
+        &mut self,
+        address: u64,
+        spans: &[PhysicalSpan],
+        protection: Protection,
+    ) -> Result<u64, &'static str> {
+        if self.state != State::Published {
+            return Err("apple-agx: UAT not published");
+        }
+        let root = self
+            .work
+            .as_mut()
+            .ok_or("apple-agx: execution VM not prepared")?;
+        let length = spans
+            .iter()
+            .try_fold(0u64, |sum, span| sum.checked_add(span.length))
+            .ok_or("apple-agx: execution mapping size overflow")?;
+        root.prepare(&mut self.tables, address, length)
+            .map_err(|_| "apple-agx: cannot prepare execution page tables")?;
+        let result = root
+            .map(&mut self.tables, address, spans, protection)
+            .map_err(|_| "apple-agx: invalid or occupied execution mapping");
+        self.tables.clean_dirty_pages();
+        if self.work_published {
+            invalidate_all();
+        }
+        result
+    }
+
+    /// Remove GPU-only, uncached lower mappings after all uses have retired.
+    ///
+    /// # Safety
+    /// Hold the global backing gate through return and exclude new GPU work.
+    /// Every vertex/fragment/compute reference must have retired, and this range
+    /// must have used GpuReadOnly/GpuReadWrite (AP_GPU, uncached). Cached firmware
+    /// mappings require a separate cache flush protocol. On error retain the
+    /// physical owner until hardware quiescence is proved.
+    pub unsafe fn unmap_retired_work(
+        &mut self,
+        address: u64,
+        spans: &[PhysicalSpan],
+        protection: Protection,
+    ) -> Result<(), &'static str> {
+        if self.state != State::Published || !self.work_published {
+            return Err("apple-agx: execution VM not published");
+        }
+        if !matches!(protection, Protection::GpuReadOnly | Protection::GpuReadWrite) {
+            return Err("apple-agx: execution retirement requires GPU-only memory");
+        }
+        let root = self.work
+            .as_mut()
+            .ok_or("apple-agx: execution VM not prepared")?;
+        let length = root
+            .validate_mapping(&self.tables, address, spans, protection)
+            .map_err(|_| "apple-agx: retired mapping identity mismatch")?;
+        root
+            .unmap(&mut self.tables, address, length)
+            .map_err(|_| "apple-agx: invalid retired execution mapping")?;
+        self.tables.clean_dirty_pages();
+        invalidate_all();
+        Ok(())
+    }
+
+    /// # Safety
+    /// This is the first publication of slot 1 and no job may reference it
+    /// before return. Retain all mapped owners even if later submission fails.
+    pub unsafe fn publish_work_context(&mut self) -> Result<(), &'static str> {
+        if self.state != State::Published || self.work_published {
+            return Err("apple-agx: execution VM publication in invalid state");
+        }
+        let root = self
+            .work
+            .as_ref()
+            .ok_or("apple-agx: execution VM not prepared")?;
+        self.tables.clean_dirty_pages();
+        let guard = self
+            .handoff
+            .lock(&mut Clock, limit())
+            .map_err(|_| "apple-agx: execution VM handoff timed out")?;
+        // SAFETY: the boot-reserved array has 64 entries; this driver owns
+        // slot 1 exclusively. Both roots remain owned for the boot lifetime.
+        let entries = unsafe { &*(self.ttbs.address as *const [ContextEntry; CONTEXTS]) };
+        entries[1].lower.store(root.ttbr(1), Ordering::SeqCst);
+        entries[1]
+            .upper
+            .store(self.kernel.ttbr(1), Ordering::SeqCst);
+        drop(guard);
+        invalidate_all();
+        self.work_published = true;
+        Ok(())
     }
 
     /// Start gfx-ASC before waiting for firmware's PPL magic. Publish both

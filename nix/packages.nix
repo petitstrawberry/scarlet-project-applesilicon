@@ -274,9 +274,10 @@ in
 
   # Checks that every file bundles/sgfx-agx.nix copies exists, without
   # building the images (which need Scarlet's whole userspace). CI builds it.
+  # Sources are interpolated, as mkImages does, so path values reach the store.
   sgfx-agx-bundle-check = pkgs.runCommand "sgfx-agx-bundle-check" { } ''
     ${lib.concatMapStrings (layer: ''
-      test -e ${lib.escapeShellArg layer.source} || { echo "missing source for ${layer.to}" >&2; exit 1; }
+      test -e ${lib.escapeShellArg "${layer.source}"} || { echo "missing source for ${layer.to}" >&2; exit 1; }
     '') scope.bundles.sgfx-agx}
     touch $out
   '';

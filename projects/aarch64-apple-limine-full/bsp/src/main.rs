@@ -10,9 +10,15 @@ extern crate scarlet_modules;
 
 // Placeholder to force the linker to emit the .scarlet_ksyms section with enough
 // room for the post-link tool to inject the real symbol table via objcopy --update-section.
+// The dev-profile kernel keeps more symbols than 512 KiB holds, so it reserves 2 MiB.
+#[cfg(not(debug_assertions))]
+const KSYM_RESERVATION_WORDS: usize = 512 * 1024 / 8;
+#[cfg(debug_assertions)]
+const KSYM_RESERVATION_WORDS: usize = 2 * 1024 * 1024 / 8;
+
 #[unsafe(link_section = ".scarlet_ksyms")]
 #[used]
-static _KSYM_PLACEHOLDER: [u64; 65536] = [0u64; 65536];
+static _KSYM_PLACEHOLDER: [u64; KSYM_RESERVATION_WORDS] = [0u64; KSYM_RESERVATION_WORDS];
 
 #[unsafe(link_section = ".init")]
 #[unsafe(no_mangle)]

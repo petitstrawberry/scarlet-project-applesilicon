@@ -48,6 +48,9 @@ wheels/
 
 # Scarlet build artifacts
 .scarlet/
+# nix build out-links
+result
+result-*
 .scarlet-operation.lock
 *.img
 *.cpio

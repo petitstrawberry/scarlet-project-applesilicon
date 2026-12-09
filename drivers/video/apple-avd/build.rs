@@ -20,6 +20,7 @@ fn main() {
     let raw_path = out_dir.join(format!("apple-avd-fw-{firmware_feature}.bin"));
 
     println!("cargo:rerun-if-env-changed=SCARLET_APPLE_AVD_FW_FEATURE");
+    println!("cargo:rerun-if-env-changed=SCARLET_APPLE_AVD_FW_CARGO_CONFIG");
     println!(
         "cargo:rerun-if-changed={}",
         firmware_dir.join("Cargo.toml").display()
@@ -37,8 +38,12 @@ fn main() {
         firmware_dir.join("src").display()
     );
 
-    build_firmware(&firmware_dir, &firmware_feature);
-    let elf_path = firmware_dir.join("target/thumbv7m-none-eabi/release/apple-avd-fw");
+    // Build into OUT_DIR rather than the firmware's own target directory:
+    // the source may be read-only (a Nix store path), and the kernel build's
+    // CARGO_TARGET_DIR would otherwise redirect the nested build elsewhere.
+    let target_dir = out_dir.join("apple-avd-fw-target");
+    build_firmware(&firmware_dir, &firmware_feature, &target_dir);
+    let elf_path = target_dir.join("thumbv7m-none-eabi/release/apple-avd-fw");
     elf_to_raw(&elf_path, &raw_path);
     println!(
         "cargo:rustc-env=SCARLET_APPLE_AVD_FW_BIN={}",
@@ -46,8 +51,14 @@ fn main() {
     );
 }
 
-fn build_firmware(firmware_dir: &Path, firmware_feature: &str) {
+fn build_firmware(firmware_dir: &Path, firmware_feature: &str, target_dir: &Path) {
     let mut command = Command::new("cargo");
+    // An offline build passes the Cargo configuration that replaces the
+    // registry with vendored sources (including the standard library's, for
+    // build-std); the kernel build's own --config does not reach this Cargo.
+    if let Some(config) = env::var_os("SCARLET_APPLE_AVD_FW_CARGO_CONFIG") {
+        command.arg("--config").arg(config);
+    }
     command
         .current_dir(firmware_dir)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -57,6 +68,10 @@ fn build_firmware(firmware_dir: &Path, firmware_feature: &str) {
             "build",
             "-Zbuild-std=core",
             "--release",
+            "--target-dir",
+        ])
+        .arg(target_dir)
+        .args([
             "--no-default-features",
             "--features",
             firmware_feature,
